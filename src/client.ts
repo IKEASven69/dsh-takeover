@@ -554,6 +554,24 @@ const CSS = `
 /* 展开态动作行：预览提示 + 单卡导出按钮 */
 .bt-preview-actions { display: flex; align-items: center; gap: 8px; justify-content: space-between;
   white-space: normal; }
+/* 0.27 机器锚点（取件首屏）：HEAD/分支/dirty/末命令+输出，值级保真 */
+.bt-anchor { font-size: 12px; line-height: 1.6; color: var(--bt-mut); white-space: pre-wrap;
+  word-break: break-word; border-left: 2px solid var(--bt-a); padding: 4px 8px; }
+.bt-anchor b { color: var(--bt-text, inherit); font-weight: 600; }
+/* 0.27 接力跳转条（父子互跳）：按钮走既有 token，坏链用 disabled + title 给理由 */
+.bt-relay-jump { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 12px;
+  color: var(--bt-mut); padding: 6px 0; }
+.bt-relay-jump button { font-size: 12px; min-height: 26px; }
+/* 0.27 交接预览-确认：六段可编辑 + 锚点 + 取消/确认 */
+.bt-hp-mask { position: fixed; inset: 0; z-index: 9998; background: var(--tk-mask, rgba(0,0,0,.32)); }
+.bt-hp { position: fixed; z-index: 9999; inset: 0; margin: auto; width: min(720px, calc(100vw - 24px)); }
+.bt-hp-grid { display: grid; gap: 10px; }
+.bt-hp-field { display: flex; flex-direction: column; gap: 4px; }
+.bt-hp-field label { font-size: 12px; color: var(--bt-mut); font-weight: 600; }
+.bt-hp-field textarea { width: 100%; box-sizing: border-box; min-height: 76px; resize: vertical;
+  font: inherit; font-size: 13px; line-height: 1.6; color: var(--bt-text, inherit);
+  background: var(--bt-card); border: 1px solid var(--bt-line); border-radius: 8px; padding: 8px 10px; }
+.bt-hp-actions { display: flex; gap: 8px; justify-content: flex-end; align-items: center; margin-top: 10px; }
 /* 收件箱工具行：即时过滤输入 + 导出全部（过滤词空 = 全量） */
 .bt-inbox-toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: -2px; }
 .bt-inbox-toolbar .bt-filter { flex: 1 1 180px; }
@@ -1647,13 +1665,160 @@ function historyTitleOf(r: HistoryRow): string {
   return t !== '' ? t : r.id
 }
 
+// ---------------------------------------------------------------------------
+// 0.27 支柱①：交接预览-确认（功能1）+ 机器锚点（功能2）的 DOM 面
+// ---------------------------------------------------------------------------
+
+/** 预览六段（服务端 POST lifeboat?preview=true 零落盘算出，可编辑后确认落 pending） */
+export interface HandoffPreviewData {
+  /** 六段草稿：键为段名（goal/files/done/remaining/stopped/warnings，可选 suggested），
+   * 值由服务端零落盘算出——与 tools.ts 的 HandoffPreviewSections（Record<string,string>）
+   * 同形，组件按 PREVIEW_FIELDS 逐段取值，缺省即空串，不强依赖具体键存在。 */
+  sections: Record<string, string>
+  anchor?: {
+    head: string | null
+    branch: string
+    dirty: string[]
+    lastCommand: string
+    lastOutput: string
+    eventCount: number
+  }
+}
+
+const PREVIEW_FIELDS: Array<{ key: keyof HandoffPreviewData['sections']; label: string }> = [
+  { key: 'goal', label: 'previewFieldGoal' },
+  { key: 'files', label: 'previewFieldFiles' },
+  { key: 'done', label: 'previewFieldDone' },
+  { key: 'remaining', label: 'previewFieldRemaining' },
+  { key: 'stopped', label: 'previewFieldStopped' },
+  { key: 'warnings', label: 'previewFieldWarnings' },
+]
+
+/** 机器锚点首屏块（值级保真：只呈现服务端给的字段值，不改写不 summarize） */
+export function AnchorBlock({ anchor, t }: {
+  anchor: NonNullable<HandoffPreviewData['anchor']>
+  t: Translate
+}): ReturnType<typeof createElement> {
+  const lines = [
+    `${t('anchorHead')}：${anchor.head ?? t('anchorNone')}`,
+    `${t('anchorBranch')}：${anchor.branch === '' ? t('anchorNone') : anchor.branch}`,
+    `${t('anchorDirty')}：${anchor.dirty.length === 0 ? t('anchorNone') : anchor.dirty.join('、')}`,
+    `${t('anchorLastCmd')}：${anchor.lastCommand === '' ? t('anchorNone') : anchor.lastCommand}`,
+    `${t('anchorLastOut')}：${anchor.lastOutput === '' ? t('anchorNone') : anchor.lastOutput}`,
+  ]
+  return createElement('div', { className: 'bt-anchor', 'data-bt-anchor': '1' },
+    createElement('b', null, `${t('anchorTitle')}：`),
+    lines.join('\n'))
+}
+
+/** 接力跳转条（0.27 功能4）：parent ← child 双向按钮，点后 query 置目标卡 id。
+ * 坏链（目标不在账本/断链）与成环边停用并给理由；state.ledger 缺席 → 整条不渲染（零变化）。 */
+export function RelayJumpBar({ t, ledger, onJump }: {
+  t: Translate
+  ledger: NonNullable<TakeoverState['ledger']> | undefined
+  onJump: (id: string) => void
+}): ReturnType<typeof createElement> | null {
+  if (ledger === undefined || ledger === null || typeof ledger !== 'object') return null
+  const chains = Array.isArray(ledger.chains) ? ledger.chains : []
+  const allIds = new Set<string>()
+  for (const c of chains) {
+    for (const s of (Array.isArray(c.steps) ? c.steps : [])) {
+      if (typeof s.id === 'string' && s.id !== '') allIds.add(s.id)
+    }
+  }
+  const links: Array<{ parent: string; child: string; reason: string | null }> = []
+  for (const c of chains) {
+    const cyclic = c.cycle === true
+    for (const s of (Array.isArray(c.steps) ? c.steps : [])) {
+      const child = typeof s.id === 'string' ? s.id : ''
+      for (const [other, broken] of [
+        [typeof s.supersedes === 'string' ? s.supersedes : '', typeof s.brokenTo === 'string' ? s.brokenTo : ''],
+        [typeof s.receiptFor === 'string' ? s.receiptFor : '', ''],
+      ] as Array<[string, string]>) {
+        if (other === '' || child === '') continue
+        const reason = cyclic
+          ? t('relayCycleStop')
+          : (broken === other || !allIds.has(other) || !allIds.has(child))
+            ? t('relayBadLink', { id: other })
+            : null
+        links.push({ parent: other, child, reason })
+      }
+    }
+  }
+  if (links.length === 0) return null
+  return createElement('div', { className: 'bt-relay-jump', 'data-bt-relay-jump': '1' },
+    createElement('span', null, `${t('relayJumpTitle')}：`),
+    ...links.map((l, i) => createElement('span', { key: `rl-${i}`, style: { display: 'inline-flex', gap: 4, alignItems: 'center' } },
+      createElement('button', {
+        className: 'bt-btn bt-btn-xs', type: 'button', disabled: l.reason !== null,
+        title: l.reason ?? t('relayFromTitle', { id: l.parent }),
+        'data-bt-relay-from': l.parent,
+        onClick: () => onJump(l.parent),
+      }, `${t('relayFrom')} ${l.parent.slice(0, 12)}`),
+      createElement('span', { 'aria-hidden': true }, '←'),
+      createElement('button', {
+        className: 'bt-btn bt-btn-xs', type: 'button', disabled: l.reason !== null,
+        title: l.reason ?? t('relayToTitle', { id: l.child }),
+        'data-bt-relay-to': l.child,
+        onClick: () => onJump(l.child),
+      }, `${t('relayTo')} ${l.child.slice(0, 12)}`),
+      l.reason !== null ? createElement('span', { className: 'bt-tag bt-tag-lowinfo', title: l.reason }, t('relayDisabled')) : null,
+    )),
+  )
+}
+
+/** 六段预览-确认：textarea 可编辑；取消关壳不动状态；确认把六段交回调用方落 pending */
+export function HandoffPreview({ t, preview, busy, onCancel, onConfirm }: {
+  t: Translate
+  preview: HandoffPreviewData
+  busy: boolean
+  onCancel: () => void
+  onConfirm: (sections: HandoffPreviewData['sections']) => void
+}): ReturnType<typeof createElement> {
+  const [draft, setDraft] = useState<Record<string, string>>(() => ({ ...preview.sections }))
+  const confirm = (): void => {
+    if (busy) return
+    const out: Record<string, string> = {}
+    for (const f of PREVIEW_FIELDS) out[f.key] = draft[f.key] ?? ''
+    if (typeof draft['suggested'] === 'string') out['suggested'] = draft['suggested']
+    onConfirm(out as HandoffPreviewData['sections'])
+  }
+  return createElement('div', { className: 'bt-hp' },
+    createElement('div', { className: 'bt-sub' }, t('hpHint')),
+    createElement('div', { className: 'bt-hp-grid' },
+      ...PREVIEW_FIELDS.map((f) =>
+        createElement('div', { className: 'bt-hp-field', key: f.key },
+          createElement('label', { htmlFor: `hp-${f.key}` }, t(f.label)),
+          createElement('textarea', {
+            id: `hp-${f.key}`,
+            'data-bt-preview-section': f.key,
+            value: draft[f.key] ?? '',
+            onChange: (e: { target: { value: string } }) => setDraft((prev) => ({ ...prev, [f.key]: e.target.value })),
+          }),
+        ),
+      ),
+    ),
+    preview.anchor !== undefined ? createElement(AnchorBlock, { anchor: preview.anchor, t }) : null,
+    createElement('div', { className: 'bt-hp-actions' },
+      createElement('button', {
+        className: 'bt-btn', 'data-bt-preview-cancel': '1', type: 'button',
+        onClick: onCancel, title: t('previewCancelTitle'),
+      }, t('previewCancel')),
+      createElement('button', {
+        className: 'bt-btn bt-btn-primary', 'data-bt-preview-confirm': '1', type: 'button',
+        disabled: busy, onClick: confirm, title: t('previewConfirmTitle'),
+      }, busy ? t('previewBusy') : t('previewConfirm')),
+    ),
+  )
+}
+
 /**
  * 收件箱视图的「历史」块：懒加载（首次展开才拉 /dsh-takeover/history，30s 轮询
  * 不背这个账），列表渲染每轮（标题 / 寄存时刻 / 停点摘要），点击行展开复用现有
  * 预览纪律（.bt-preview + 边界说明，说明里如实交代摘要出处）。空态诚实：
  * 「暂无归档卡」描述的是 archived/ 现状，加载失败单独明说不粉饰。
  */
-export function InboxHistory({ t, lang, archivedCount, onRestore, restoreBusyId }: {
+export function InboxHistory({ t, lang, archivedCount, onRestore, restoreBusyId, onJump }: {
   t: Translate
   lang: Lang
   /** state.archivedCount：未拉取前的块头徽标口径（拉取后以服务端 total 为准） */
@@ -1662,6 +1827,8 @@ export function InboxHistory({ t, lang, archivedCount, onRestore, restoreBusyId 
   onRestore: (id: string) => void
   /** 正在恢复的卡 id（按钮按行显示恢复中） */
   restoreBusyId: string | null
+  /** 0.27 功能4：卡是一等对象——链行跳到父卡 / 整卡回查（query 置卡 id） */
+  onJump?: (id: string) => void
 }): ReturnType<typeof createElement> {
   const [open, setOpen] = useState(false)
   const [rows, setRows] = useState<HistoryRow[] | null>(null)
@@ -1770,6 +1937,25 @@ export function InboxHistory({ t, lang, archivedCount, onRestore, restoreBusyId 
                       ? createElement('span', null, `　${t('historyChainLabel')}：${r.supersedes}`)
                       : null,
                   ),
+                  // 0.27 功能4：链行父子互跳 + 整卡回查（坏链停用由账本 cycle/brokenTo 标注决定）
+                  onJump !== undefined
+                    ? createElement('span', { className: 'bt-relay-jump', 'data-bt-history-jump': '1' },
+                        r.supersedes !== undefined && r.supersedes !== ''
+                          ? createElement('button', {
+                              className: 'bt-btn bt-btn-xs', type: 'button',
+                              'data-bt-parent-jump': r.supersedes,
+                              onClick: () => onJump(r.supersedes as string),
+                              title: t('relayFromTitle', { id: r.supersedes }),
+                            }, `${t('relayFrom')} ${r.supersedes.slice(0, 12)}`)
+                          : null,
+                        createElement('button', {
+                          className: 'bt-btn bt-btn-xs', type: 'button',
+                          'data-bt-card-jump': r.id,
+                          onClick: () => onJump(r.id),
+                          title: t('relayCardTitle', { id: r.id }),
+                        }, t('relayCardJump')),
+                      )
+                    : null,
                   // 弃置恢复（0.26 triage 接线）：归档卡的逆操作出口——搬回 pending/ 重新可见可取件
                   createElement('span', { className: 'bt-preview-actions' },
                     createElement('span', { className: 'bt-preview-hint' }, t('historyHint')),
@@ -1807,9 +1993,11 @@ function ledgerIsEmpty(l: NonNullable<TakeoverState['ledger']>): boolean {
   return ledNum(w?.lifecycleEvents) === 0 && ledNum(w?.relayRecords) === 0 && ledNum(c?.batons) === 0
 }
 
-export function RelayLedgerBlock({ t, lang }: {
+export function RelayLedgerBlock({ t, lang, onJump }: {
   t: Translate
   lang: Lang
+  /** 0.27 功能4：链行的每一棒可跳到该卡（query 置卡 id）；老宿主 ledger 缺席时本块整块不渲染 */
+  onJump?: (id: string) => void
 }): ReturnType<typeof createElement> {
   const [open, setOpen] = useState(false)
   const [data, setData] = useState<TakeoverState['ledger'] | null>(null)
@@ -1909,6 +2097,22 @@ export function RelayLedgerBlock({ t, lang }: {
                 : null,
             ),
           ),
+          // 0.27 功能4：链行每棒一键跳到该卡（整卡一等对象）；成环/断链靠上面标注停用提示
+          onJump !== undefined && ids.length > 0
+            ? createElement('span', { className: 'bt-relay-jump', 'data-bt-ledger-jump': '1' },
+                ...ids.map((id) => createElement('button', {
+                  key: `jump-${id}`, className: 'bt-btn bt-btn-xs', type: 'button',
+                  'data-bt-ledger-card': id,
+                  disabled: broken.includes(id) || (c.cycle === true && cycleIds.includes(id)),
+                  title: broken.includes(id)
+                    ? t('relayBadLink', { id })
+                    : c.cycle === true && cycleIds.includes(id)
+                      ? t('relayCycleStop')
+                      : t('relayCardTitle', { id }),
+                  onClick: () => onJump(id),
+                }, id.slice(0, 12))),
+              )
+            : null,
         )
       })
       // 僵尸行：id + 标题（诚实空串回退 id）；救生艇抢出单独标注不混口径
@@ -3084,6 +3288,26 @@ export function WorkspaceBody({ t, locale, navigate, chrome, sessionId, showHelp
   // 有座位的工作台把当前会话 id 带进轮询：host 半据此附 state.contextHealth（0.26 预警主挂点）
   const { state, setState, error, setError, reload, generationRef } = useTakeoverPolling(sessionId)
   const lang: Lang = langOf(locale)
+  // 0.27 功能2：机器锚点按需展开（GET state?anchor=1），主轮询不背这笔账；
+  // 拉取失败按老宿主降级为空——锚点块不渲染，绝不编。
+  const [anchors, setAnchors] = useState<Record<string, NonNullable<HandoffPreviewData['anchor']>> | null>(null)
+  const [relayLedger, setRelayLedger] = useState<TakeoverState['ledger']>(undefined)
+  useEffect(() => {
+    let alive = true
+    void getJson<TakeoverState>('/dsh-takeover/state?anchor=1&ledger=1')
+      .then((s) => {
+        if (!alive) return
+        setAnchors(s.anchors ?? null)
+        setRelayLedger(s.ledger) // 老 host 缺席 → undefined → 跳转条零变化不渲染
+      })
+      .catch(() => { if (alive) { setAnchors(null); setRelayLedger(undefined) } })
+    return () => { alive = false }
+  }, [sessionId])
+  // 0.27 功能4：整卡一等对象——链行/父子跳转统一走这里：切回收件箱 + query 置卡 id
+  const jumpToCard = (id: string): void => {
+    setView('inbox')
+    setQuery(id)
+  }
   // 新手引导条：知道了之后 localStorage 记住不再出现
   const [onboardGone, setOnboardGone] = useState(() => { try { return localStorage.getItem('dsh-takeover-onboard') === '1' } catch { return true } })
   // 收件箱即时过滤词：空串 = 不过滤（纯前端，输入即滤，清空恢复全部）
@@ -3156,15 +3380,16 @@ export function WorkspaceBody({ t, locale, navigate, chrome, sessionId, showHelp
   }
   // 救生艇（lifeboat）：上下文炸了也不经模型把运行态抢出来——POST 直调 host 半的
   // pushHandoff（事件流确定性蒸馏，不调 LLM）。有 sessionId 座位才渲染（设置卡无座位
-  // 不出现）；响应带全量 state 就地采纳（provider/sync 端点同款），同步结果随通知横幅如实带出
+  // 不出现）；响应带全量 state 就地采纳（provider/sync 端点同款），同步结果随通知横幅如实带出。
+  // 0.27 功能1：sections 是六段预览确认后的编辑稿；缺省走事件流兜底（旧行为零变化）
   const [lifeboatBusy, setLifeboatBusy] = useState(false)
-  const lifeboat = (): void => {
+  const lifeboatDirect = (sections?: HandoffPreviewData['sections']): void => {
     if (lifeboatBusy || sessionId === undefined || sessionId === '') return
     setLifeboatBusy(true)
     const gen = ++generationRef.current
     void post<{ ok: true; id: string; detail?: string; synced?: { ok: boolean; detail?: string; error?: string }; state?: TakeoverState } | { ok: false; error: string }>(
       '/dsh-takeover/lifeboat',
-      { sessionId },
+      { sessionId, ...(sections !== undefined ? { sections } : {}) },
     )
       .then((r) => {
         if (gen !== generationRef.current) return
@@ -3184,14 +3409,13 @@ export function WorkspaceBody({ t, locale, navigate, chrome, sessionId, showHelp
       })
       .finally(() => setLifeboatBusy(false))
   }
-  // 上下文预警条的动作钮（0.26 集成接线 §5.3，warn→deposit 建议）：把寄存指令 queue 进
-  // 当前会话（POST /dsh-takeover/send 既有端点，与「交接出去」卡同一条通路）——
-  // critical 走上面的救生艇钮，不另设端点
+  // 上下文预警条动作钮 / 交接出去（POST /send 既有端点）：0.27 功能1 把编辑后的六段
+  // 随 sections 带进指令，寄存侧原样使用；缺省（无 sections）指令与旧版逐字一致
   const [depositBusy, setDepositBusy] = useState(false)
-  const depositNow = (): void => {
+  const depositDirect = (sections?: HandoffPreviewData['sections']): void => {
     if (depositBusy || sessionId === undefined || sessionId === '') return
     setDepositBusy(true)
-    void post<{ ok: true } | { ok: false; error: string }>('/dsh-takeover/send', { sessionId, target: 'any', lang })
+    void post<{ ok: true } | { ok: false; error: string }>('/dsh-takeover/send', { sessionId, target: 'any', lang, ...(sections !== undefined ? { sections } : {}) })
       .then((r) => {
         if (!r.ok) throw new Error(r.error)
         showNotice(t('sentNotice'))
@@ -3199,6 +3423,40 @@ export function WorkspaceBody({ t, locale, navigate, chrome, sessionId, showHelp
       })
       .catch((e: unknown) => setError(e instanceof Error ? e.message : String(e)))
       .finally(() => setDepositBusy(false))
+  }
+  // 预览-确认控制器：先 POST lifeboat?preview=true 零落盘取六段草稿 + 锚点；
+  // 取消关壳（状态零变化）；确认才落 pending。fail-open：预览端点异常直接走旧动作，
+  // 绝不因辅助面故障拦真实接管/交接，也不编预览内容。
+  const [preview, setPreview] = useState<HandoffPreviewData | null>(null)
+  const [previewBusy, setPreviewBusy] = useState(false)
+  const [previewMode, setPreviewMode] = useState<'lifeboat' | 'send'>('lifeboat')
+  const openPreview = (mode: 'lifeboat' | 'send'): void => {
+    if (sessionId === undefined || sessionId === '' || previewBusy) return
+    setPreviewBusy(true)
+    void post<{ ok: true; preview: HandoffPreviewData; note?: string } | { ok: false; error: string }>(
+      '/dsh-takeover/lifeboat', { sessionId, preview: true },
+    )
+      .then((r) => {
+        // 老 host 不认 preview 参数时会回 { ok:true } 但无 preview 字段——按「预览不可用」
+        // fail-open 直接走旧动作，既不渲染残缺预览，也不拦真实接管/交接
+        if (!r.ok || r.preview === undefined || typeof r.preview !== 'object') throw new Error(r.ok === false ? r.error : '预览面缺席')
+        setPreviewMode(mode)
+        setPreview(r.preview)
+        return undefined
+      })
+      .catch(() => {
+        // fail-open：预览面异常绝不拦真实接管/交接——直接走旧动作，不编预览内容
+        if (mode === 'lifeboat') lifeboatDirect()
+        else depositDirect()
+      })
+      .finally(() => setPreviewBusy(false))
+  }
+  const openLifeboatPreview = (): void => openPreview('lifeboat')
+  const confirmPreview = (sections: HandoffPreviewData['sections']): void => {
+    const mode = previewMode
+    setPreview(null)
+    if (mode === 'lifeboat') lifeboatDirect(sections)
+    else depositDirect(sections)
   }
   const clear = (): void => {
     if (!confirmClear) {
@@ -3443,8 +3701,8 @@ export function WorkspaceBody({ t, locale, navigate, chrome, sessionId, showHelp
             ? createElement('button', {
                 className: 'bt-btn bt-btn-xs',
                 type: 'button',
-                disabled: lifeboatBusy,
-                onClick: lifeboat,
+                disabled: lifeboatBusy || previewBusy,
+                onClick: openLifeboatPreview,
                 title: t('lifeboatTitle'),
               }, lifeboatBusy ? t('lifeboatBusy') : t('contextStripLifeboatBtn'))
             : null,
@@ -3452,8 +3710,8 @@ export function WorkspaceBody({ t, locale, navigate, chrome, sessionId, showHelp
             ? createElement('button', {
                 className: 'bt-btn bt-btn-xs',
                 type: 'button',
-                disabled: depositBusy,
-                onClick: depositNow,
+                disabled: depositBusy || previewBusy,
+                onClick: () => openPreview('send'),
                 title: t('contextStripDepositTitle'),
               }, depositBusy ? t('sendBusy') : t('contextStripDepositBtn'))
             : null,
@@ -3580,10 +3838,10 @@ export function WorkspaceBody({ t, locale, navigate, chrome, sessionId, showHelp
           key: 'lifeboat',
           className: 'bt-btn',
           type: 'button',
-          disabled: lifeboatBusy,
-          onClick: lifeboat,
+          disabled: lifeboatBusy || previewBusy,
+          onClick: openLifeboatPreview,
           title: t('lifeboatTitle'),
-        }, lifeboatBusy ? t('lifeboatBusy') : t('lifeboatBtn'))
+        }, lifeboatBusy || previewBusy ? t('lifeboatBusy') : t('lifeboatBtn'))
       : null,
     createElement('button', {
       key: 'clear',
@@ -3625,6 +3883,19 @@ export function WorkspaceBody({ t, locale, navigate, chrome, sessionId, showHelp
       : null,
   ]
   const inboxBody: Node[] = [
+    // 0.27 功能4：接力条双向跳转（父子互跳）；ledger 缺席的老宿主组件自身零渲染
+    createElement(RelayJumpBar, { t, ledger: relayLedger, onJump: jumpToCard }),
+    // 0.27 功能2：取件首屏锚点（值级保真，按需展开；无锚点不渲染）
+    anchors !== null && Object.keys(anchors).length > 0
+      ? createElement('div', { key: 'anchor-strip', 'data-bt-anchor-strip': '1' },
+          ...Object.entries(anchors).map(([id, a]) =>
+            createElement('div', { key: `anchor-${id}` },
+              createElement('div', { className: 'bt-sub' }, `${t('anchorCard')}：${id}`),
+              createElement(AnchorBlock, { anchor: a, t }),
+            ),
+          ),
+        )
+      : null,
     tiles,
     state !== null
       ? createElement(PendingList, {
@@ -3659,9 +3930,9 @@ export function WorkspaceBody({ t, locale, navigate, chrome, sessionId, showHelp
         ),
     // 卡链历史（接力账本的可见面）：懒加载 archived/ 回查，空态诚实；0.26 triage 接线
     // 增「恢复」动作（归档卡的逆操作出口）
-    createElement(InboxHistory, { t, lang, archivedCount, onRestore: restoreArchived, restoreBusyId }),
+    createElement(InboxHistory, { t, lang, archivedCount, onRestore: restoreArchived, restoreBusyId, onJump: jumpToCard }),
     // 接力总账（0.26 第三波接线）：懒加载 GET state?ledger=1 三源翻账——链/僵尸/闭集计数
-    createElement(RelayLedgerBlock, { t, lang }),
+    createElement(RelayLedgerBlock, { t, lang, onJump: jumpToCard }),
     // 总线体检明细（0.26 doctor 接线）：有发现才渲染，issues 按严重度分级展示
     doctor !== undefined && doctorIssues.length > 0 ? createElement(DoctorBlock, { doctor, t }) : null,
   ]
@@ -3722,6 +3993,26 @@ export function WorkspaceBody({ t, locale, navigate, chrome, sessionId, showHelp
           : null,
       ),
     ),
+    // 0.27 功能1：交接预览-确认模态。取消只关壳不动状态；确认才把六段落 pending
+    preview !== null
+      ? createElement('div', { className: 'bt-hp-mask', 'data-bt-preview-mask': '1', onClick: () => setPreview(null) })
+      : null,
+    preview !== null
+      ? createElement('div', {
+          className: 'bt-card bt-hp', role: 'dialog', 'aria-modal': true,
+          'aria-label': t('previewTitle'), 'data-bt-preview-dialog': '1',
+          style: { ...themeVars(true), margin: '16px', maxWidth: 720, maxHeight: '86vh', overflow: 'auto' },
+        },
+          createElement('div', { className: 'bt-head' },
+            createElement('b', null, t('previewTitle')),
+            createElement('button', { className: 'bt-btn bt-btn-xs', type: 'button', 'data-bt-preview-close': '1', onClick: () => setPreview(null) }, t('closeBtn')),
+          ),
+          createElement(HandoffPreview, {
+            t, preview, busy: lifeboatBusy || depositBusy || previewBusy,
+            onCancel: () => setPreview(null), onConfirm: confirmPreview,
+          }),
+        )
+      : null,
   )
 }
 

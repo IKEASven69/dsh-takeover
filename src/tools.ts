@@ -163,6 +163,116 @@ export function renderCoverageLine(coverage: unknown): string | null {
 }
 
 // ---------------------------------------------------------------------------
+// A1.5 机器可校验锚点（0.27 支柱①功能2）
+// ---------------------------------------------------------------------------
+// 「做到哪 / 还差什么 / 停在哪」的强字段。所有值都来自确定性来源（git 命令 +
+// 事件流），不经 LLM 改写、不摘要、不推断——取件方拿到的是值级保真的现场，
+// 而不是被蒸馏过一遍的叙述。走 extras 通道持久化（core renderCard 把 extras
+// 殿后渲染回 frontmatter），不碰 handoff: 1 协议段/四态账本/签名三态。
+// ---------------------------------------------------------------------------
+
+/** 机器可校验锚点（纯字段 type 别名——每个字段都是 JsonValue，过 defineTool 输出契约） */
+export type HandoffAnchor = {
+  /** 寄存时刻 HEAD commit（git rev-parse HEAD）；unborn/非 git 拿不到为 null（如实缺省） */
+  head: string | null
+  /** 寄存时刻分支名（与 card.git.branch 同一次采集，不会各说各话） */
+  branch: string
+  /** dirty 文件清单（core collectGitSnapshot.changed 原样，不排序不改写） */
+  dirty: string[]
+  /** 最后一条命令（事件流原样截断，500 字封顶） */
+  lastCommand: string
+  /** 最后一条命令的输出摘要（工具结果事件原文截断，不推断；拿不到空串） */
+  lastOutput: string
+  /** 事件总数（回读原文 seq 的上界） */
+  eventCount: number
+}
+
+/** 锚点输出摘要上限（单条结果原文截断；共享收件箱全量重读，必须封顶） */
+export const ANCHOR_OUTPUT_MAX = 200
+
+/** 从一条工具结果事件里抽可见输出文本。形状容忍（各家事件流命名不一）：
+ *  data.output / data.result.output / data.result / data.content / data.text /
+ *  message.content[].text。任何一步不符回空串，绝不抛。 */
+function resultTextOf(ev: unknown): string {
+  if (ev === null || typeof ev !== 'object') return ''
+  const e = ev as Record<string, unknown>
+  const data = e['data'] !== null && typeof e['data'] === 'object' ? e['data'] as Record<string, unknown> : e
+  const candidates: unknown[] = [
+    data['output'],
+    (data['result'] !== null && typeof data['result'] === 'object' ? (data['result'] as Record<string, unknown>)['output'] : undefined),
+    data['result'],
+    data['content'],
+    data['text'],
+  ]
+  const msg = data['message']
+  if (msg !== null && typeof msg === 'object') {
+    const parts = (msg as Record<string, unknown>)['content']
+    if (Array.isArray(parts)) {
+      for (const p of parts) {
+        if (p && typeof p === 'object' && typeof (p as Record<string, unknown>)['text'] === 'string') {
+          candidates.push((p as Record<string, unknown>)['text'])
+        }
+      }
+    }
+  }
+  for (const c of candidates) {
+    if (typeof c === 'string' && c.trim() !== '') return stripControlChars(c).trim()
+  }
+  return ''
+}
+
+/**
+ * 采集锚点（确定性纯函数）：git 三件套来自调用方已算好的 baseline/gitSnapshot
+ * （与 card.git / extras.baseline 同源同次），最后命令来自 facts.commands，
+ * 输出摘要来自事件流里最后一条结果事件原文。零 LLM、零推断。
+ */
+export function collectAnchor(
+  events: unknown[],
+  baseline: { head: string | null },
+  gitSnapshot: { branch: string; changed: string[] },
+  facts: SessionFacts,
+): HandoffAnchor {
+  let lastOutput = ''
+  for (const ev of events) {
+    if (ev === null || typeof ev !== 'object') continue
+    const type = String((ev as { type?: unknown }).type ?? '')
+    if (!/result/i.test(type)) continue
+    const text = resultTextOf(ev)
+    if (text !== '') lastOutput = text
+  }
+  if (lastOutput.length > ANCHOR_OUTPUT_MAX) lastOutput = `${lastOutput.slice(0, ANCHOR_OUTPUT_MAX)}…`
+  return {
+    head: baseline.head,
+    branch: gitSnapshot.branch,
+    dirty: gitSnapshot.changed,
+    lastCommand: facts.commands.at(-1) ?? '',
+    lastOutput,
+    eventCount: facts.eventCount,
+  }
+}
+
+/** 从卡片 extras 防御式取锚点（外来卡/坏数据一律 undefined——不渲染不报错） */
+export function anchorFromExtras(extras: unknown): HandoffAnchor | undefined {
+  if (extras === null || typeof extras !== 'object') return undefined
+  const a = (extras as Record<string, unknown>)['anchor']
+  if (a === null || typeof a !== 'object' || Array.isArray(a)) return undefined
+  const m = a as Record<string, unknown>
+  if (m['head'] !== null && typeof m['head'] !== 'string') return undefined
+  if (typeof m['branch'] !== 'string') return undefined
+  if (!Array.isArray(m['dirty']) || !m['dirty'].every((x) => typeof x === 'string')) return undefined
+  if (typeof m['lastCommand'] !== 'string' || typeof m['lastOutput'] !== 'string') return undefined
+  if (typeof m['eventCount'] !== 'number' || !Number.isInteger(m['eventCount']) || m['eventCount'] < 0) return undefined
+  return {
+    head: m['head'] as string | null,
+    branch: m['branch'],
+    dirty: m['dirty'] as string[],
+    lastCommand: m['lastCommand'],
+    lastOutput: m['lastOutput'],
+    eventCount: m['eventCount'],
+  }
+}
+
+// ---------------------------------------------------------------------------
 // A2. 四轴 IR 立约 + 仓库基线
 // ---------------------------------------------------------------------------
 
@@ -675,6 +785,8 @@ export interface PushArgs {
   confirmSkeleton?: boolean
   /** 密钥闸旁路：扫描命中疑似密钥时，确认带密寄存（留痕进返回值） */
   allowSecrets?: boolean
+  /** 交接预览-确认（0.27 功能1）：true 只返回六段草稿不落盘；用户编辑后去掉此标志重传即寄存 */
+  preview?: boolean
 }
 
 export type PushResult =
@@ -991,6 +1103,9 @@ ${honest}`
     const baseline: RepoBaseline | undefined = baselineSrc.remote !== null || baselineSrc.head !== null
       ? { remote: baselineSrc.remote, head: baselineSrc.head, branch: gitSnapshot.branch }
       : undefined
+    // 机器可校验锚点（0.27 支柱①功能2）：值级保真，非 LLM 改写；同源同次采集，
+    // 与 card.git / extras.baseline 口径一致，不进六段正文（四态账本统计口径不变）
+    const anchor = collectAnchor(probe.events, baselineSrc, gitSnapshot, facts)
     const card: Card = {
       handoff: 1,
       id: generateId(),
@@ -1006,6 +1121,12 @@ ${honest}`
         // 四轴 IR 立约缺省：会话卡。内部出卡通道（opts.extras）可覆盖为 memory/config
         axis: 'session' satisfies CardAxis,
         coverage,
+        anchor,
+        // 回读原文的指针（0.27 功能3）：只存来源会话 id + 事件数上界，不带任何原文——
+        // 「原文不进卡」纪律不变；取件侧显式授权才按 seq 有界回读
+        ...(sessionId !== ''
+          ? { contextSource: { session: sessionId, events: facts.eventCount } }
+          : {}),
         ...(secretHits.length > 0 && args.allowSecrets === true ? { secretsBypass: secretHits.map((h) => `${h.rule}@${h.section}`) } : {}),
         ...(baseline !== undefined ? { baseline } : {}),
         // 接力体检三档章（0.26 集成接线）：只有 cleared/cautioned 上卡面（blocked 只活在
@@ -1108,6 +1229,63 @@ ${honest}`
       ...(secretHits.length > 0 && args.allowSecrets === true ? { secretsBypass: secretHits.map((h) => h.rule) } : {}),
       // 上下文预警旁证：仅 warn/critical 随结果带出（写侧旁证与缓存，呈现走 GET state）
       ...(contextHealth.level === 'warn' || contextHealth.level === 'critical' ? { contextHealth } : {}),
+    }
+  } catch (e) {
+    return { ok: false, error: readableError(e) }
+  }
+}
+
+/** 交接预览（0.27 支柱①功能1）：零落盘算出六段草稿 + 锚点，供 UI 先预览-编辑-确认。
+ * 与 pushHandoff 的无入参兜底路径同口径（probe → collectFacts → factsToSections +
+ * 同款净化/限量），确认时把（可能编辑过的）六段作为 args 回传 pushHandoff 落盘。
+ * 纯读会话对象，不写卡、不写盘、不改任何状态——取消即无副作用。 */
+/** 可编辑六段（JsonValue 兼容：纯字符串索引签名，过 defineTool 输出契约） */
+export type HandoffPreviewSections = Record<string, string>
+
+export type HandoffPreview =
+  | {
+      ok: true
+      /** 六段预览（goal/files/done/remaining/stopped/warnings） */
+      sections: HandoffPreviewSections
+      /** 机器锚点（同一份确定性采集，确认落卡时重算——不依赖 UI 回传，防篡改） */
+      anchor: HandoffAnchor
+      skipped: boolean
+      note: string
+    }
+  | { ok: false; error: string }
+
+export function buildHandoffPreview(session: unknown, opts?: { cwd?: string }): HandoffPreview {
+  try {
+    const probe = probeSessionEvents(session)
+    const facts = probe.skipped
+      ? { userMessages: [], writeEdits: [], commands: [], gitCommits: [], keyFiles: new Set<string>(), lastTodo: null, lastGoal: '', eventCount: 0 }
+      : collectFacts(probe.events)
+    const fallback = factsToSections(facts, probe.skipped, probe.note)
+    const s = session as { header?: { cwd?: unknown } } | null | undefined
+    const rawCwd = (typeof opts?.cwd === 'string' && opts.cwd.trim() !== '' && opts.cwd.trim())
+      || (typeof s?.header?.cwd === 'string' ? s.header.cwd : '')
+      || process.cwd()
+    const cwd = stripControlChars(rawCwd).slice(0, MAX_CWD_CHARS)
+    const section = (v: string): string => {
+      const clean = defuseHeadingLines(stripControlChars(v))
+      return clean.length <= MAX_SECTION_CHARS ? clean : `${clean.slice(0, MAX_SECTION_CHARS)}\n…（超长截断）`
+    }
+    const sections: HandoffPreviewSections = {
+      goal: section(fallback.goal),
+      files: section(fallback.files),
+      done: section(fallback.done),
+      remaining: section(fallback.remaining),
+      stopped: section(fallback.stopped),
+      warnings: section(fallback.warnings),
+    }
+    const gitSnapshot = collectGitSnapshot(cwd)
+    const baselineSrc = collectRepoBaseline(cwd)
+    return {
+      ok: true,
+      sections,
+      anchor: collectAnchor(probe.events, baselineSrc, gitSnapshot, facts),
+      skipped: probe.skipped,
+      note: probe.note,
     }
   } catch (e) {
     return { ok: false, error: readableError(e) }
@@ -1248,6 +1426,8 @@ export type InboxLoadResult =
       crossOS?: { source: string; local: string }
       /** 卡内 extras.baseline 的仓库基线（防御式提取，外来卡/坏数据缺省） */
       baseline?: RepoBaseline
+      /** 卡内 extras.anchor 的机器可校验锚点（0.27 功能2；值级保真，外来旧卡缺省） */
+      anchor?: HandoffAnchor
       /** 信封验签结论：unsigned=无签名（旧卡/外写卡），no-key=有签名但本机无对应密钥 */
       sig?: SigVerdict
       /** 随卡归档的 hippo 快照侧车路径（0.26 蒸馏侧车；卡无侧车缺省） */
@@ -1283,6 +1463,7 @@ export function inboxLoad(id: string, opts?: { dir?: string }): InboxLoadResult 
     const distill = consumeDistillSidecar(trimmed, opts?.dir)
     const coverage = coverageFromExtras(card.extras)
     const baseline = baselineFromExtras(card.extras)
+    const anchor = anchorFromExtras(card.extras)
     const axis = axisFromExtras(card.extras)
     // 延续回执（0.26 集成接线 §5.1③/§5.2）：取件即回执——程序化产出回执卡挂接力链
     // （supersedes=源卡 id）并记 lifecycle continued。fail-open 硬纪律：任何失败只进
@@ -1345,6 +1526,7 @@ export function inboxLoad(id: string, opts?: { dir?: string }): InboxLoadResult 
     if (axis !== undefined) out.axis = axis
     if (coverage !== undefined) out.coverage = coverage
     if (baseline !== undefined) out.baseline = baseline
+    if (anchor !== undefined) out.anchor = anchor
     if (envelopeChars !== undefined) out.envelopeChars = envelopeChars
     if (patchArchived !== undefined) {
       if (patchArchived.path !== undefined) {
@@ -1381,6 +1563,170 @@ export function inboxLoad(id: string, opts?: { dir?: string }): InboxLoadResult 
     // core 层中文错误（收件箱无此待取件等）原样透传；系统错误包中文口径
     return { ok: false, error: readableError(e) }
   }
+}
+
+// ---------------------------------------------------------------------------
+// 回读原文（0.27 支柱①功能3）：卡里只存指针，默认不读；显式授权才按 seq 有界回读。
+// 任何一步读不到/越界都回规范错误值，绝不编原文、绝不写外部 harness 会话存储。
+// ---------------------------------------------------------------------------
+
+/** 单次回读的事件条数硬上限（有界：防止一条命令把整段会话原文拉进上下文） */
+export const MAX_CONTEXT_EVENTS = 50
+/** 单条事件文本上限 */
+const CONTEXT_TEXT_MAX = 500
+
+export type ContextEvent = {
+  seq: number
+  type: string
+  text: string
+}
+
+export type ContextReadResult =
+  | { ok: true; session: string; available: number; events: ContextEvent[]; note?: string }
+  | { ok: false; error: string }
+
+/** 从一条事件里抽可读原文（形状容忍，零推断）：用户消息取 content[].text，
+ * 工具调用取 command/file_path，结果取 output/result/content；拿不到回空串。 */
+function eventTextOf(ev: unknown): string {
+  if (ev === null || typeof ev !== 'object') return ''
+  const e = ev as Record<string, unknown>
+  const data = e['data'] !== null && typeof e['data'] === 'object' ? e['data'] as Record<string, unknown> : e
+  const t = resultTextOf(ev)
+  if (t !== '') return t
+  let parsed: Record<string, unknown> | null = null
+  try {
+    const raw = data['arguments']
+    if (typeof raw === 'string') {
+      const v: unknown = JSON.parse(raw)
+      if (v !== null && typeof v === 'object' && !Array.isArray(v)) parsed = v as Record<string, unknown>
+    }
+  } catch { /* 工具参数不是 JSON：跳过 */ }
+  if (parsed !== null) {
+    for (const k of ['command', 'file_path', 'path']) {
+      if (typeof parsed[k] === 'string' && parsed[k] !== '') return String(parsed[k])
+    }
+  }
+  const blocks = data['content']
+  if (Array.isArray(blocks)) {
+    for (const b of blocks) {
+      if (b && typeof b === 'object' && typeof (b as Record<string, unknown>)['text'] === 'string') {
+        return String((b as Record<string, unknown>)['text'])
+      }
+    }
+  }
+  const source = data['source']
+  if (source && typeof source === 'object' && (source as Record<string, unknown>)['kind'] === 'user') {
+    const content = data['content']
+    if (Array.isArray(content)) return eventTextOf({ data: { content } })
+  }
+  return ''
+}
+
+/**
+ * 按 seq 有界回读源会话原文。`n` = 取尾部 n 条（1-based seq = eventCount-n+1…eventCount）。
+ * upperBound = 卡片指针记录的事件总数：源会话事件数少于它（已压缩/截断）= 读不到，诚实报错。
+ * 默认（n<=0）由调用方不触发本函数；本函数是显式授权后的唯一原文出口。
+ */
+export function readSessionContext(session: unknown, n: number, upperBound?: number): ContextReadResult {
+  if (!Number.isInteger(n) || n <= 0) return { ok: false, error: `with-context 必须是正整数（收到 ${String(n)}）` }
+  if (n > MAX_CONTEXT_EVENTS) return { ok: false, error: `单次回读上限 ${MAX_CONTEXT_EVENTS} 条（收到 ${n}）——请缩小范围分次读` }
+  const probe = probeSessionEvents(session)
+  if (probe.skipped || session === null || session === undefined) {
+    return { ok: false, error: `源会话事件流不可读：${probe.note || '会话缺席'}——回读失败，卡内指针保持不变` }
+  }
+  const total = probe.events.length
+  if (upperBound !== undefined && total < upperBound) {
+    return { ok: false, error: `源会话现有 ${total} 条事件，少于卡片指针的 ${upperBound} 条（会话可能已压缩/截断）——按 seq 回读失败，不编原文` }
+  }
+  if (n > total) {
+    return { ok: false, error: `请求回读 ${n} 条，但源会话只有 ${total} 条事件（越界）——请减小 with-context` }
+  }
+  const start = total - n
+  const events: ContextEvent[] = []
+  for (let i = start; i < total; i += 1) {
+    const ev = probe.events[i]
+    const raw = eventTextOf(ev)
+    const text = raw.length > CONTEXT_TEXT_MAX ? `${raw.slice(0, CONTEXT_TEXT_MAX)}…` : raw
+    events.push({
+      seq: i + 1,
+      type: typeof (ev as { type?: unknown })?.type === 'string' ? String((ev as { type?: unknown }).type) : 'unknown',
+      text,
+    })
+  }
+  return { ok: true, session: String((session as { id?: unknown })?.id ?? ''), available: total, events }
+}
+
+export type InboxShowResult =
+  | {
+      ok: true
+      action: 'show'
+      id: string
+      text: string
+      /** 机器锚点（防御式提取，外来旧卡缺省） */
+      anchor?: HandoffAnchor
+      /** 回读指针（只含 source session 与事件数，绝非原文） */
+      contextSource?: { session: string; events: number }
+      /** 显式授权回读到的有界原文（默认关——未授权字段完全缺席） */
+      context?: ContextReadResult
+      /** 授权回读但读不到时的诚实理由（不编、不污染卡面） */
+      contextError?: string
+    }
+  | { ok: false; error: string }
+
+/** 只读看卡（不消费 pending，不像 load 那样搬去 archived）。withContext<=0 = 默认关，
+ * 卡内不产生任何 context 字段；>0 才按指针找源会话、按 seq 有界回读。 */
+export function inboxShow(
+  id: string,
+  withContext: number,
+  opts?: { dir?: string; session?: unknown; lookupSession?: (sessionId: string) => unknown },
+): InboxShowResult {
+  const trimmed = (id ?? '').trim()
+  if (trimmed === '') return { ok: false, error: 'id 不能为空' }
+  if (trimmed.length > MAX_ID_CHARS) {
+    return { ok: false, error: `非法卡片 id（长度 ${trimmed.length} 超上限 ${MAX_ID_CHARS}）：${trimmed.slice(0, 48)}…` }
+  }
+  try {
+    assertSafeId(trimmed)
+  } catch {
+    return { ok: false, error: `非法卡片 id（路径穿越形态被拒）：${trimmed.slice(0, 48)}` }
+  }
+  let card: ReturnType<typeof parseCardLenient> | undefined
+  for (const base of [pendingDir(opts?.dir), archivedDir(opts?.dir)]) {
+    try {
+      card = parseCardLenient(readFileSync(join(base, `${trimmed}.md`), 'utf-8'), { filename: `${trimmed}.md` })
+      break
+    } catch { /* 该处没有，试下一处 */ }
+  }
+  if (card === undefined) return { ok: false, error: `收件箱无此卡：${trimmed}（pending/ 与 archived/ 均无）` }
+  const out: Extract<InboxShowResult, { ok: true }> = {
+    ok: true,
+    action: 'show',
+    id: card.id,
+    text: renderCard(card),
+    ...(anchorFromExtras(card.extras) !== undefined ? { anchor: anchorFromExtras(card.extras) } : {}),
+  }
+  const cs = (card.extras as Record<string, unknown> | undefined)?.['contextSource']
+  const sourceId = cs !== null && typeof cs === 'object' ? String((cs as Record<string, unknown>)['session'] ?? '') : ''
+  const sourceEvents = cs !== null && typeof cs === 'object' ? (cs as Record<string, unknown>)['events'] : undefined
+  if (sourceId !== '' && typeof sourceEvents === 'number') out.contextSource = { session: sourceId, events: sourceEvents }
+  // 默认关：withContext<=0 完全不碰源会话，卡里也不产生任何原文痕迹
+  if (withContext > 0) {
+    if (sourceId === '' || typeof sourceEvents !== 'number') {
+      out.contextError = '此卡无回读指针（旧卡/外部卡）——原文不可回读'
+    } else {
+      // 源会话：优先当前会话（id 匹配），其次宿主会话注册表（防御式取，缺席诚实降级）
+      let source: unknown = null
+      const here = opts?.session
+      if (here !== null && here !== undefined && String((here as { id?: unknown })?.id ?? '') === sourceId) source = here
+      if (source === null && opts?.lookupSession !== undefined) {
+        try { source = opts.lookupSession(sourceId) ?? null } catch { source = null }
+      }
+      const r = readSessionContext(source, withContext, sourceEvents)
+      if (!r.ok) out.contextError = r.error
+      else out.context = r
+    }
+  }
+  return out
 }
 
 /** 会话探测：exec.agent 的 session（dsh-handoff 同款 typeof 防御） */
@@ -1497,13 +1843,16 @@ export function registerPushTool(ctx: Context): void {
       supersedes: { type: 'string', description: '本卡接替的前置卡 id（接力寄存时传）：记录进机器信封，取件侧提示接力链；父卡在盘（pending/archived）时其「还差什么」段自动作「上一棒遗留」前缀并入本卡（2KB 截断，确定性拼接不调 LLM）' },
       confirmSkeleton: { type: 'boolean', description: '空壳卡守门旁路：六段全是兜底占位被拦截时，确认要寄存空壳卡传 true' },
       allowSecrets: { type: 'boolean', description: '密钥闸旁路：扫描命中疑似密钥被拦截时，确认带密寄存传 true（旁路留痕）' },
+      preview: { type: 'boolean', description: '交接预览-确认：true 时只回六段预览 + 机器锚点，不落盘、不入收件箱；用户编辑六段后去掉此标志重传即寄存。取消（不重传）对状态零影响' },
     },
     output: {
       schema: {
         type: 'object',
         additionalProperties: true,
         properties: {
-          ok: { type: 'boolean', description: '是否成功寄存' },
+          ok: { type: 'boolean', description: '是否成功寄存（preview=true 时预览成功亦为 true）' },
+          sections: { type: 'json', description: 'preview=true：六段预览草稿（可编辑后回传寄存）' },
+          anchor: { type: 'json', description: 'preview=true：机器可校验锚点' },
           id: { type: 'string', description: '卡片 id（文件名去 .md）' },
           path: { type: 'string', description: '落盘绝对路径' },
           coverage: { type: 'json', description: '四态覆盖率统计 { statements, marked, unmarked }（只统计不强制）' },
@@ -1515,6 +1864,10 @@ export function registerPushTool(ctx: Context): void {
       render: renderPush,
     },
     async execute(args: PushArgs, exec: { agent?: Agent; signal?: AbortSignal }) {
+      // 交接预览-确认（0.27 功能1）：preview=true 零落盘只回六段草稿 + 锚点
+      if (args.preview === true) {
+        return buildHandoffPreview(sessionOf(exec), { cwd: args.cwd })
+      }
       // 0.26 probe 接线：宿主 tokenMeter 在手即传——官方代价投影随预警旁证带出（缺席诚实降级）
       const result = pushHandoff(sessionOf(exec), args, { tokenMeter: safeTokenMeter(ctx) })
       // 寄存成功后的宿主通知（阻塞式问答面板；服务缺席/客户端离线静默降级）
@@ -1561,14 +1914,15 @@ export type InboxSearchValue =
 export function registerInboxTool(ctx: Context): void {
   ctx.tools.register(defineTool({
     name: 'handoff_inbox',
-    description: '交接卡片收件箱：action=list 列 ~/.handoff/pending/ 待取件（id/来源/项目/时间）；action=load + id 取件（消费即弃，卡片移到 archived/，随卡消费机器信封，附 git 核验 MISMATCH/UNAVAILABLE 警告与四态覆盖率；卡带仓库基线 baseline 时输出 clone → checkout → apply → 跑测试四步恢复指引；memory 轴卡输出「记忆已随卡注入」吸收提示）；action=history 按 project 或 cwd 回查 archived/ 已归档卡（卡链检索：id/标题/寄存时刻/停点摘要/接替 supersedes，时间正序尾 50 条）；action=pin / unpin + id 置顶/取消置顶（本机视图 sidecar，收件箱列表置顶展示；卡被取件或弃置后置顶自动失效，不报错）；action=restore + id 弃置恢复（archived/ 整卡按 dismiss 同一清单反向搬回 pending/ 重新可取件；pending 已有同名文件时拒绝覆盖）；action=search + q 检索待取件（编号/标题/来源/项目子串匹配；includeBody:true 时逐卡读 .md 全文匹配并给命中行摘要，量级为几十毫秒级线性扫）。返回 { ok, ... } 规范值。',
+    description: '交接卡片收件箱：action=list 列 ~/.handoff/pending/ 待取件（id/来源/项目/时间）；action=load + id 取件（消费即弃，卡片移到 archived/，随卡消费机器信封，附 git 核验 MISMATCH/UNAVAILABLE 警告与四态覆盖率；卡带仓库基线 baseline 时输出 clone → checkout → apply → 跑测试四步恢复指引；memory 轴卡输出「记忆已随卡注入」吸收提示）；action=show + id 只读看卡（不消费、不搬盘，附机器锚点 anchor；默认不回读原文）；action=history 按 project 或 cwd 回查 archived/ 已归档卡（卡链检索：id/标题/寄存时刻/停点摘要/接替 supersedes，时间正序尾 50 条）；action=pin / unpin + id 置顶/取消置顶（本机视图 sidecar，收件箱列表置顶展示；卡被取件或弃置后置顶自动失效，不报错）；action=restore + id 弃置恢复（archived/ 整卡按 dismiss 同一清单反向搬回 pending/ 重新可取件；pending 已有同名文件时拒绝覆盖）；action=search + q 检索待取件（编号/标题/来源/项目子串匹配；includeBody:true 时逐卡读 .md 全文匹配并给命中行摘要，量级为几十毫秒级线性扫）。show 带 withContext N（正整数，默认 0 关）时按卡内指针从源会话按 seq 回读尾部 N 条原文（单次上限 50、越界/不可读诚实报错）——原文永不进卡，只在此显式授权时临时读取。返回 { ok, ... } 规范值。',
     parameters: {
-      action: { type: 'string', required: true, enum: ['list', 'load', 'history', 'pin', 'unpin', 'restore', 'search'], description: 'list 列待取件；load 取件（消费即弃）；history 卡链检索（查 archived/）；pin/unpin 置顶开关；restore 弃置恢复（archived→pending）；search 检索待取件' },
-      id: { type: 'string', description: 'load/restore 必填：卡片 id；pin/unpin：卡片 id' },
+      action: { type: 'string', required: true, enum: ['list', 'load', 'show', 'history', 'pin', 'unpin', 'restore', 'search'], description: 'list 列待取件；load 取件（消费即弃）；show 只读看卡（默认不回读原文）；history 卡链检索（查 archived/）；pin/unpin 置顶开关；restore 弃置恢复（archived→pending）；search 检索待取件' },
+      id: { type: 'string', description: 'load/show/restore 必填：卡片 id；pin/unpin：卡片 id' },
       project: { type: 'string', description: 'history：按项目名过滤 archived/ 卡（与 cwd 同时给则为 AND）' },
       cwd: { type: 'string', description: 'history：按工作目录过滤 archived/ 卡（与 project 同时给则为 AND）' },
       q: { type: 'string', description: 'search 必填：查询词（空串回空命中，不做全量枚举）' },
       includeBody: { type: 'boolean', description: 'search：true 时逐卡读 .md 全文匹配并给命中行摘要（缺省只匹配编号/标题/来源/项目元字段）' },
+      withContext: { type: 'number', description: 'show 专用：显式授权回读源会话尾部 N 条原文（正整数，默认 0 关；单次上限 50）——卡里只存指针，原文永不进卡' },
     },
     output: {
       schema: {
@@ -1589,6 +1943,10 @@ export function registerInboxTool(ctx: Context): void {
           hippoPath: { type: 'string', description: 'load：随卡归档的 hippo 记忆快照侧车路径（卡无侧车缺省）' },
           hippoWarn: { type: 'string', description: 'load：侧车搬移失败说明（侧车留 pending，取件不受影响；正常缺省）' },
           receiptNote: { type: 'string', description: 'load：延续回执落账附注（生成成功/失败如实附注；回执卡自身被取件缺省）' },
+          anchor: { type: 'json', description: 'show/load：机器可校验锚点 { head, branch, dirty, lastCommand, lastOutput, eventCount }（值级保真，旧卡缺省）' },
+          contextSource: { type: 'json', description: 'show：回读指针 { session, events }（只存指针，绝非原文；旧卡缺省）' },
+          context: { type: 'json', description: 'show 且 withContext>0：按 seq 有界回读的原文（默认关——未授权字段完全缺席）' },
+          contextError: { type: 'string', description: 'show 且 withContext>0 但读不到/越界时的诚实理由（不编原文）' },
           moved: { type: 'number', description: 'restore：搬回 pending/ 的文件份数' },
           scanned: { type: 'number', description: 'search：实际扫描的卡数' },
           hits: { type: 'json', description: 'search：命中清单 [{ id, agent, title, project, where, lines }]（where=meta/body/meta+body；lines=正文命中行摘要）' },
@@ -1598,8 +1956,20 @@ export function registerInboxTool(ctx: Context): void {
       },
       render: renderInbox,
     },
-    async execute(args: { action?: string; id?: string; project?: string; cwd?: string; q?: string; includeBody?: boolean }, exec: { agent?: Agent; signal?: AbortSignal }) {
+    async execute(args: { action?: string; id?: string; project?: string; cwd?: string; q?: string; includeBody?: boolean; withContext?: number }, exec: { agent?: Agent; signal?: AbortSignal }) {
       if (args.action === 'list') return inboxList()
+      if (args.action === 'show') {
+        // 显式授权才回读（withContext 默认 0 = 关）；lookupSession 从 ctx.root 防御式取，
+        // 老宿主缺席只降级为「当前会话不符则读不到」，绝不拦真实取件
+        const root = (ctx as unknown as { root?: { sessions?: { get?: (id: string) => unknown } } }).root
+        const lookup = (sid: string): unknown => {
+          try { return root?.sessions?.get?.(sid) ?? null } catch { return null }
+        }
+        return inboxShow(args.id ?? '', typeof args.withContext === 'number' ? args.withContext : 0, {
+          session: sessionOf(exec),
+          lookupSession: lookup,
+        })
+      }
       if (args.action === 'history') return inboxHistory({ project: args.project, cwd: args.cwd })
       // 0.26 triage 接线：置顶/取消置顶/弃置恢复/正文检索——模块层自带 id 消毒与规范错误值
       if (args.action === 'pin') {
@@ -1648,7 +2018,7 @@ export function registerInboxTool(ctx: Context): void {
         }
         return result
       }
-      return { ok: false, error: `未知 action：${String(args.action)}（支持 list / load / history / pin / unpin / restore / search）` }
+      return { ok: false, error: `未知 action：${String(args.action)}（支持 list / load / show / history / pin / unpin / restore / search）` }
     },
   }))
 }

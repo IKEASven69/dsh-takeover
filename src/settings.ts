@@ -21,6 +21,7 @@ import { listPins, type InboxSearchResult } from './inboxtriage.ts'
 import { scanStore, type DoctorReport } from './sessiondoctor.ts'
 import { readMachineName } from './directed.ts'
 import type { RelayLedger } from './relayledger.ts'
+import { anchorFromExtras, type HandoffAnchor } from './tools.ts'
 
 // 停用规范错误值文案在 foreign.ts（disabledError），本模块只管开关存取与状态组装
 
@@ -228,6 +229,22 @@ export interface TakeoverState {
    * aggregateLedger() 并入本字段（inboxQuery 同款「无参请求响应零变化」扩展）；
    * 聚合自身承诺绝不抛，路由层仍兜绝对意外字段缺省。 */
   ledger?: RelayLedger
+  /** 0.27 支柱①功能2：机器可校验锚点（按卡 id 索引）。**同 ledger 按需展开**——
+    * GET state 带 ?anchor=1 时由路由层并入；无参请求响应零变化。 */
+  anchors?: Record<string, HandoffAnchor>
+}
+
+/** 锚点按需展开的读侧辅助（只读 pending 卡 extras.anchor；坏卡/无锚点跳过，不抛）。
+ * 与 buildState 同盘同口径；路由层 ?anchor=1 才调用，30s 轮询主请求不背这笔账。 */
+export function anchorsOf(dir?: string): Record<string, HandoffAnchor> {
+  const out: Record<string, HandoffAnchor> = {}
+  try {
+    for (const c of listPendingReport(dir).cards) {
+      const a = anchorFromExtras(c.extras)
+      if (a !== undefined) out[c.id] = a
+    }
+  } catch { /* 读盘异常：空映射，不编 */ }
+  return out
 }
 
 // ---------------------------------------------------------------------------

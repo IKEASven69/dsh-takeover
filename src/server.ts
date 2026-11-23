@@ -35,11 +35,11 @@ import { defaultForeignReaders, foreignResolveOne, foreignSessionRead, foreignSe
 import { depositCommand, outboundCommand, OUTBOUND_LABELS, takeoverCommand, type Lang, type SessionRowLike } from './browser-view.ts'
 import { relayProvenancePath, writeRelayProvenance } from './relay-records.ts'
 import { pushMemoryCard, scanMemorySources } from './memory.ts'
-import { pushHandoff, inboxHistory } from './tools.ts'
+import { buildHandoffPreview, pushHandoff, inboxHistory, type HandoffPreview, type PushArgs } from './tools.ts'
 import { recordLifecycleEvent } from './lifecycle.ts'
 import { probeContexthealth, type ContexthealthReport } from './contexthealth.ts'
 import { restoreFromArchived, searchInbox, setPin, unsetPin, type InboxSearchResult } from './inboxtriage.ts'
-import { buildState, clearArchived, dismissPending, isProviderEnabled, setProviderEnabled } from './settings.ts'
+import { anchorsOf, buildState, clearArchived, dismissPending, isProviderEnabled, setProviderEnabled } from './settings.ts'
 import { loadSyncConfig, syncNow, syncPull, syncPush, syncSetup, type SyncOutcome } from './sync.ts'
 import { applyRestore, createBackup, dryRunRestore, listBackups, rollbackRestore } from './envbackup.ts'
 import { aggregateLedger, type RelayLedger } from './relayledger.ts'
@@ -558,6 +558,7 @@ export function registerTakeoverRoutes(
               let out = session !== undefined && session !== null ? withContextHealth(state, session, tokenMeterOf()) : state
               if (searchQ.trim() !== '') out = withInboxQuery(out, searchQ, includeBody)
               if (wantLedger) out = withLedger(out)
+              if (q.get('anchor') === '1') out = { ...out, anchors: anchorsOf() }
               sendJson(response, 200, out)
             },
             (error: unknown) => { sendJson(response, 500, { error: error instanceof Error ? error.message : String(error) }) },
@@ -758,29 +759,49 @@ export function registerTakeoverRoutes(
                 // target 是 chips 键（claude/any/…），换算成展示名进指令
                 const targetKey = String(body['target'] ?? 'any')
                 const targetLabel = (OUTBOUND_LABELS as Record<string, { zh: string; en: string }>)[targetKey]?.[lang] ?? targetKey
+                // 0.27 功能1：预览-确认后把编辑过的六段随指令带给寄存侧。缺省（无 sections）
+                // 时指令与旧版逐字一致——无参请求响应零变化；有 sections 才追加「原样使用」块
+                const sections = body['sections']
+                const sectionLabels: Record<string, { zh: string; en: string }> = {
+                  goal: { zh: '目标', en: 'Goal' }, files: { zh: '涉及文件', en: 'Files' },
+                  done: { zh: '做到哪', en: 'Done' }, remaining: { zh: '还差什么', en: 'Remaining' },
+                  stopped: { zh: '停在哪', en: 'Stopped' }, warnings: { zh: '读者警告', en: 'Warnings' },
+                }
+                const editedParts: string[] = []
+                if (sections !== null && typeof sections === 'object') {
+                  for (const [k, label] of Object.entries(sectionLabels)) {
+                    const v = (sections as Record<string, unknown>)[k]
+                    if (typeof v === 'string' && v.trim() !== '') editedParts.push(`## ${label[lang]}\n${v}`)
+                  }
+                }
+                const instruction = editedParts.length > 0
+                  ? `${outboundCommand(lang, targetLabel)}\n\n${lang === 'en'
+                      ? 'The following six sections were previewed and confirmed by the user. Use them verbatim as the card sections (do not rewrite):\n'
+                      : '以下是用户已预览确认的六段内容，请原样用作寄存卡对应段（不要再改写）：\n'}${editedParts.join('\n\n')}`
+                  : outboundCommand(lang, targetLabel)
                 const sessionId = String(body['sessionId'] ?? '').trim()
                 if (sessionId === '') {
-                  sendJson(response, 200, { ok: false, error: '缺少当前会话 id（老宿主座位不带 sessionId 时走复制路径）', instruction: outboundCommand(lang, targetLabel) })
+                  sendJson(response, 200, { ok: false, error: '缺少当前会话 id（老宿主座位不带 sessionId 时走复制路径）', instruction })
                   return
                 }
                 const controller = sessionControllerOf(ctx)
                 if (controller === undefined) {
                   // 规范降级：带指令回包，面板自动退回复制路径
-                  sendJson(response, 200, { ok: false, error: '宿主缺会话控制器，一键交接不可用——请复制指令粘进输入框', instruction: outboundCommand(lang, targetLabel) })
+                  sendJson(response, 200, { ok: false, error: '宿主缺会话控制器，一键交接不可用——请复制指令粘进输入框', instruction })
                   return
                 }
                 void controller.prompt({
                   requestId: randomUUID(),
                   sessionId,
                   mode: 'queue',
-                  content: [{ type: 'text', text: outboundCommand(lang, targetLabel) }],
+                  content: [{ type: 'text', text: instruction }],
                 }, new AbortController().signal).then(
                   () => { sendJson(response, 200, { ok: true }) },
                   (e: unknown) => {
                     sendJson(response, 200, {
                       ok: false,
                       error: e instanceof Error ? e.message : String(e),
-                      instruction: outboundCommand(lang, targetLabel),
+                      instruction,
                     })
                   },
                 )
@@ -1081,8 +1102,30 @@ export function registerTakeoverRoutes(
                     sendJson(response, 200, { ok: false, error: `会话 ${sessionId} 不在场（宿主会话服务未挂载或会话已关闭）——救生艇需要活的会话事件流` })
                     return
                   }
+                  // 0.27 支柱①功能1——预览-确认（复用本端点，不新增端点名）：
+                  // preview=true 只算六段草稿 + 机器锚点，零落盘/零 lifecycle/零同步——
+                  // 用户取消即无任何状态变化。确认时把（可能编辑过的）六段随 sections 回传。
+                  if (body['preview'] === true) {
+                    const preview: HandoffPreview = buildHandoffPreview(session, {
+                      cwd: typeof body['cwd'] === 'string' ? body['cwd'] : undefined,
+                    })
+                    sendJson(response, 200, preview.ok
+                      ? { ok: true, preview: { sections: preview.sections, anchor: preview.anchor }, skipped: preview.skipped, note: preview.note }
+                      : preview)
+                    return
+                  }
+                  // 确认落盘：sections 是编辑后的六段（缺省 = 空对象 → 走事件流兜底，旧行为零变化）；
+                  // pushHandoff 内部对段值做 ANSI/控制字符剥离 + 伪标题解除 + 128K 截断，外来输入不成注入面
+                  const rawSections = body['sections']
+                  const edited: PushArgs = {}
+                  if (rawSections !== null && typeof rawSections === 'object') {
+                    for (const k of ['goal', 'files', 'done', 'remaining', 'stopped', 'warnings', 'suggested']) {
+                      const v = (rawSections as Record<string, unknown>)[k]
+                      if (typeof v === 'string') (edited as Record<string, unknown>)[k] = v
+                    }
+                  }
                   // 0.26 probe 接线：写侧探测同享官方代价投影（tokenMeter 在手即传，缺席诚实降级）
-                  const result = pushHandoff(session, { confirmSkeleton: true }, { tokenMeter: tokenMeterOf() })
+                  const result = pushHandoff(session, { confirmSkeleton: true, ...edited }, { tokenMeter: tokenMeterOf() })
                   if (!result.ok) {
                     // 写侧闸拒收（密钥闸等）：规范错误值原样回，拦截理由不隐瞒
                     //（闸内已自记 lifecycle 事件，这里不重复记）

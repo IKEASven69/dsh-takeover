@@ -243,6 +243,21 @@ interface CoverageStats {
   unmarked: number;
   [k: string]: number;
 }
+/** 机器可校验锚点（纯字段 type 别名——每个字段都是 JsonValue，过 defineTool 输出契约） */
+type HandoffAnchor = {
+  /** 寄存时刻 HEAD commit（git rev-parse HEAD）；unborn/非 git 拿不到为 null（如实缺省） */
+  head: string | null;
+  /** 寄存时刻分支名（与 card.git.branch 同一次采集，不会各说各话） */
+  branch: string;
+  /** dirty 文件清单（core collectGitSnapshot.changed 原样，不排序不改写） */
+  dirty: string[];
+  /** 最后一条命令（事件流原样截断，500 字封顶） */
+  lastCommand: string;
+  /** 最后一条命令的输出摘要（工具结果事件原文截断，不推断；拿不到空串） */
+  lastOutput: string;
+  /** 事件总数（回读原文 seq 的上界） */
+  eventCount: number;
+};
 /**
  * 四轴 IR 立约——axis：这张卡是哪根轴的载荷。
  * 'session'=会话轴（工作交接卡，六段接续工作）；'memory'=记忆轴（记忆快照卡，按条目吸收）；
@@ -312,6 +327,8 @@ interface PushArgs {
   confirmSkeleton?: boolean;
   /** 密钥闸旁路：扫描命中疑似密钥时，确认带密寄存（留痕进返回值） */
   allowSecrets?: boolean;
+  /** 交接预览-确认（0.27 功能1）：true 只返回六段草稿不落盘；用户编辑后去掉此标志重传即寄存 */
+  preview?: boolean;
 }
 type PushResult = {
   ok: true;
@@ -462,6 +479,8 @@ type InboxLoadResult = {
   };
   /** 卡内 extras.baseline 的仓库基线（防御式提取，外来卡/坏数据缺省） */
   baseline?: RepoBaseline;
+  /** 卡内 extras.anchor 的机器可校验锚点（0.27 功能2；值级保真，外来旧卡缺省） */
+  anchor?: HandoffAnchor;
   /** 信封验签结论：unsigned=无签名（旧卡/外写卡），no-key=有签名但本机无对应密钥 */
   sig?: SigVerdict;
   /** 随卡归档的 hippo 快照侧车路径（0.26 蒸馏侧车；卡无侧车缺省） */
@@ -2197,6 +2216,9 @@ interface TakeoverState {
    * aggregateLedger() 并入本字段（inboxQuery 同款「无参请求响应零变化」扩展）；
    * 聚合自身承诺绝不抛，路由层仍兜绝对意外字段缺省。 */
   ledger?: RelayLedger;
+  /** 0.27 支柱①功能2：机器可校验锚点（按卡 id 索引）。**同 ledger 按需展开**——
+   * GET state 带 ?anchor=1 时由路由层并入；无参请求响应零变化。 */
+  anchors?: Record<string, HandoffAnchor>;
 }
 /** 启动触发器回写最近一次 maybeAutoUpgradeSnapshot 结果（index.ts 激活处调用；
  * undefined = 清空，如触发器自身异常时让 state 不残留上一进程的旧话） */
