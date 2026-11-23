@@ -44,6 +44,11 @@ import { loadSyncConfig, syncNow, syncPull, syncPush, syncSetup, type SyncOutcom
 import { applyRestore, createBackup, dryRunRestore, listBackups, rollbackRestore } from './envbackup.ts'
 import { aggregateLedger, type RelayLedger } from './relayledger.ts'
 import { assessForeignTakeover, type PreflightCard } from './preflight.ts'
+// 0.3 战略版：只读端点消费的纯函数模块（fail-open，不写盘）
+import { buildDecisionBasis } from './timing-economics.ts'
+import { renderDeviceInbox } from './cross-device.ts'
+import { detectStalls } from './receipt-bus.ts'
+import { needsHumanAttention } from './team-bridge.ts'
 
 function sendJson(response: ServerResponse, code: number, body: unknown): void {
   response.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
@@ -1169,7 +1174,87 @@ export function registerTakeoverRoutes(
           return
         }
 
-        sendJson(response, 404, { error: `未知路由：/dsh-takeover/${sub}（支持 state / history / sessions / session-preview / preflight / takeover / send / memory-scan / memory-push / provider / clear-archived / dismiss-pending / pin / unpin / restore-archived / sync / env-backup / lifeboat）` })
+        // ---------------------------------------------------------------------
+        // 0.3 战略版只读端点族（GET /dsh-takeover/v3/*）：消费 8 个纯函数模块的
+        // 数据面。全部只读、fail-open、readGuard 同源闸；异常一律 {ok:false} 200，
+        // 不拦任何真实接管/交接主流程。无数据源时如实缺省，不编造。
+        // ---------------------------------------------------------------------
+        if (sub.startsWith('v3/')) {
+          if (request.method !== 'GET') {
+            response.writeHead(405, { allow: 'GET' })
+            response.end()
+            return
+          }
+          if (!readGuard(request)) {
+            sendJson(response, 403, { ok: false, error: '仅接受本机同源读取' })
+            return
+          }
+          const action = sub.slice(3)
+          const q = new URL(request.url ?? '/', 'http://localhost').searchParams
+          // v3/decision：从当前会话 contextHealth 生成「继续背 vs 现在交接」决策依据
+          if (action === 'decision') {
+            const session = sessionById(q.get('sessionId') ?? '')
+            if (session === undefined || session === null) {
+              sendJson(response, 200, { ok: false, error: '无会话座位，决策依据不可计算（如实缺省）' })
+              return
+            }
+            try {
+              const report = probeContexthealth(session, tokenMeterOf())
+              // 只透传原始观测量与上游依据，不编 usage/window（report 只有 ratio，反推即造数）
+              const basis = buildDecisionBasis({
+                basis: report.basis,
+                triggers: report.triggers,
+                compressionCount: q.has('compressionCount') ? Number(q.get('compressionCount')) : undefined,
+                cjkChars: q.has('cjkChars') ? Number(q.get('cjkChars')) : undefined,
+              })
+              sendJson(response, 200, basis)
+            } catch (e) {
+              sendJson(response, 200, { ok: false, error: e instanceof Error ? e.message : String(e) })
+            }
+            return
+          }
+          // v3/devices：把收件箱 pending 映射成跨设备只读签收视图（四分组）
+          if (action === 'devices') {
+            void stateBody().then(
+              (state) => {
+                const device = q.get('device') ?? 'local'
+                const cards = (state.pending ?? []).map((p) => ({
+                  id: p.id,
+                  title: p.title || p.preview || p.id,
+                  source: p.agent,
+                  updatedAt: p.pushedAt,
+                  state: 'delivered' as const,
+                }))
+                sendJson(response, 200, renderDeviceInbox(cards, device))
+              },
+              (error: unknown) => { sendJson(response, 200, { ok: false, error: error instanceof Error ? error.message : String(error) }) },
+            )
+            return
+          }
+          // v3/stalls：交付卡死检测（goal 超期 / 重复投递 / confirm 超时）——需 receipts 数据源，
+          // 当前插件尚无 receipt 台账落盘，如实返回「数据源缺席」而非编造告警。
+          if (action === 'stalls') {
+            sendJson(response, 200, {
+              ok: false,
+              error: '交付回执台账尚未落盘（0.3 数据面就绪、写路径接线待后续版本）——不编造卡死告警',
+              capability: 'detectStalls',
+            })
+            return
+          }
+          // v3/team：团队接管状态——需团队 worker 状态数据源（官方 team 编排未接入），如实缺省
+          if (action === 'team') {
+            sendJson(response, 200, {
+              ok: false,
+              error: '团队 worker 状态尚未接入（0.3 翻译层就绪、状态源待官方 team API）——不编造团队告警',
+              capability: 'needsHumanAttention',
+            })
+            return
+          }
+          sendJson(response, 200, { ok: false, error: `未知 v3 端点：${action}（支持 decision / devices / stalls / team）` })
+          return
+        }
+
+        sendJson(response, 404, { error: `未知路由：/dsh-takeover/${sub}（支持 state / history / sessions / session-preview / preflight / takeover / send / memory-scan / memory-push / provider / clear-archived / dismiss-pending / pin / unpin / restore-archived / sync / env-backup / lifeboat / v3/*）` })
       },
     }))
   })

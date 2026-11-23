@@ -225,3 +225,58 @@ export {
 } from '../skills/index.ts'
 export type { ResumeSkillSpec } from '../skills/index.ts'
 export { LEDGER_SKILL_CONTENT, SENDTO_SKILL_CONTENT, ALMANAC_SKILL_CONTENT } from '../skills/index.ts'
+// ---------------------------------------------------------------------------
+// 0.3 战略版导出面（8 个独立纯函数模块——开放交接卡协议 / 回执总线 / 择时经济学 /
+// 团队接管桥 / 跨设备签收面 / 救生艇2.0 / 记忆漂移审计 / 跨人分享）。
+// 全部零新工具名、零新依赖、fail-open；接线在 server 只读端点与消费方面，
+// 本导出面让它们进入 build 产物并对外可被其它插件/脚本直接 import。
+// ---------------------------------------------------------------------------
+export {
+  HANDOFF_CARD_VERSION, SECTION_KEYS, HARNESS_KINDS, ANCHOR_KINDS, SIGNATURE_ALGORITHMS, HANDOFF_LIMITS,
+  parseHandoffCard, serializeHandoffCard, validateHandoffCard, diffHandoffCards,
+  fromClaudeCode, fromCodex, fromDsh, toDsh,
+} from './handoff-schema.ts'
+export type {
+  HandoffCardV1, HandoffSectionsV1, HandoffSourceV1, HandoffAnchorV1, HandoffSignatureV1,
+  HandoffViolation, HandoffDiffEntry, HandoffParseResult, HandoffParseOk, HandoffValidationResult,
+  HandoffSerializeResult, HandoffDiffResult, HandoffAdapterResult, ToDshResult, DshNativeCardStub,
+} from './handoff-schema.ts'
+export {
+  RECEIPT_ACTIONS, RECEIPT_FORMATS, STALL_CODES,
+  makeReceipt, renderReceipt, detectStalls, mergeReceipts, appendLedgerLine, parseLedger,
+} from './receipt-bus.ts'
+export type {
+  Receipt, ReceiptDeps, MakeReceiptParams, StallCard, StallOptions, StallWarning,
+  MakeReceiptResult, RenderReceiptResult, StallResult, MergeResult, AppendResult, ParseResult,
+} from './receipt-bus.ts'
+export {
+  classifyCompression, estimateCarryVsRestart, cjkBudget, crossLineWarning, buildDecisionBasis,
+  ESTIMATION_WORDS, hasEstimationWord,
+} from './timing-economics.ts'
+export type { TimingResult } from './timing-economics.ts'
+export {
+  workerStateToCardDraft, humanAnswerToPayload, mergeTeamStates, needsHumanAttention,
+  TEAM_WORKER_STATUSES, isTeamWorkerStatus, needsHumanStatus, sanitizeTeamText,
+} from './team-bridge.ts'
+export type { TeamWorkerState, TeamWorkerStatus } from './team-bridge.ts'
+export {
+  DEVICE_STATES, DEVICE_EVENTS, transitionState, renderDeviceInbox, claimCard, isStale,
+} from './cross-device.ts'
+export type {
+  DeviceState, DeviceRef, DeviceInput, CrossDeviceCard, ClaimReceipt,
+  DeviceInboxItem, DeviceInboxGroups, DeviceInboxView,
+} from './cross-device.ts'
+export {
+  captureRescueSnapshot, diffRescueSnapshots, buildRecoveryPlan, verifyChecksum, detectCrashSignals,
+} from './lifeboat2.ts'
+export type { RescueSnapshot, RescueDiff } from './lifeboat2.ts'
+export {
+  TRUSTS, snapshotMemory, auditDrift, filterInjectable, renderDriftReport,
+} from './memory-drift.ts'
+export type {
+  Trust, MemoryEntry, MemorySnapshot, DriftReport, DriftHint,
+} from './memory-drift.ts'
+export {
+  buildSharePackage, previewSharePackage, landSharePackage, sanitizeShareText, shareChecksumOf,
+} from './handoff-share.ts'
+export type { SharePackage, ShareManifest, ShareCardInput } from './handoff-share.ts'
