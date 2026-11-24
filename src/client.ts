@@ -3303,6 +3303,35 @@ export function WorkspaceBody({ t, locale, navigate, chrome, sessionId, showHelp
       .catch(() => { if (alive) { setAnchors(null); setRelayLedger(undefined) } })
     return () => { alive = false }
   }, [sessionId])
+  // 0.3 择时决策：预警态时按需拉 v3/decision（服务端 buildDecisionBasis 的真实决策），
+  // 不进主轮询（30s 不背这笔账）；非预警态/无座位 → 清空不渲染。fail-open：拉取失败不影响预警条。
+  type V3Decision = { ok: true; color: string; basis: string; signals: string[]; recommendHandoff: boolean } | { ok: false; error: string }
+  const [v3Decision, setV3Decision] = useState<V3Decision | null>(null)
+  const ctxLevel = state?.contextHealth?.level
+  useEffect(() => {
+    const warn = ctxLevel === 'warn' || ctxLevel === 'critical'
+    if (!warn || sessionId === undefined || sessionId === '') { setV3Decision(null); return }
+    let alive = true
+    void getJson<V3Decision>(`/dsh-takeover/v3/decision?sessionId=${encodeURIComponent(sessionId)}`)
+      .then((d) => {
+        if (!alive) return
+        // 防御式规整：服务端/测试 mock 可能缺字段，渲染面前补成完整结构，fail-open
+        if (d !== null && typeof d === 'object' && d.ok === true) {
+          const raw = d as unknown as Record<string, unknown>
+          setV3Decision({
+            ok: true,
+            color: typeof raw['color'] === 'string' ? raw['color'] : 'ok',
+            basis: typeof raw['basis'] === 'string' ? raw['basis'] : '',
+            signals: Array.isArray(raw['signals']) ? (raw['signals'] as unknown[]).filter((x): x is string => typeof x === 'string') : [],
+            recommendHandoff: raw['recommendHandoff'] === true,
+          })
+        } else {
+          setV3Decision(null)
+        }
+      })
+      .catch(() => { if (alive) setV3Decision(null) })
+    return () => { alive = false }
+  }, [ctxLevel, sessionId])
   // 0.27 功能4：整卡一等对象——链行/父子跳转统一走这里：切回收件箱 + query 置卡 id
   const jumpToCard = (id: string): void => {
     setView('inbox')
@@ -3715,6 +3744,28 @@ export function WorkspaceBody({ t, locale, navigate, chrome, sessionId, showHelp
                 title: t('contextStripDepositTitle'),
               }, depositBusy ? t('sendBusy') : t('contextStripDepositBtn'))
             : null,
+        )
+      : null,
+    // 0.3 择时决策块（v3/decision）：预警态且服务端给出决策时，紧跟预警条呈现
+    // 「继续背 vs 现在交接」的可操作依据；不重复 basis（预警条已有），只补信号与建议。
+    // 拉取失败/非预警态 → v3Decision=null → 零渲染，预警条原样保留。
+    v3Decision !== null && v3Decision.ok
+      ? createElement('div', {
+          key: 'v3decision',
+          className: 'bt-banner bt-banner-info',
+          style: { display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' },
+          'data-v3': 'decision',
+          'data-color': v3Decision.color,
+        },
+          createElement('span', { style: { fontWeight: 600, flex: '1 1 200px', minWidth: 0 } },
+            `${t('contextStripLead')} ${typeof v3Decision.basis === 'string' ? v3Decision.basis : ''}`,
+          ),
+          Array.isArray(v3Decision.signals) && v3Decision.signals.length > 0
+            ? createElement('span', { style: { fontSize: 11, color: 'var(--tk-mut)' } }, v3Decision.signals.join(' · '))
+            : null,
+          createElement('span', { style: { fontSize: 11, color: 'var(--tk-mut)' } },
+            v3Decision.recommendHandoff ? t('contextStripDepositTitle') : t('contextStripLifeboatTitle'),
+          ),
         )
       : null,
     // 新手三步引导条（仅浮层挂载；「知道了」后 localStorage 记住不再出现）
