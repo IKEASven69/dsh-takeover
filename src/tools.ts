@@ -56,6 +56,13 @@ import { consumeDistillSidecar, produceSnapshot } from './distill.ts'
 import { generateReceiptCard } from './receipt.ts'
 // 0.26 扩展波接线（triage）：置顶 / 弃置恢复 / 正文过滤——handoff_inbox 的既有工具位扩展
 import { restoreFromArchived, searchInbox, setPin, unsetPin, type InboxSearchResult } from './inboxtriage.ts'
+// 0.3 战略版接线：审计回执总线（取件写账）+ v3 只读 action + 开放卡 v1 寄存 + v3 台账 IO。
+// 全部 fail-open：任何失败只进附注/缺省，绝不拦 push/load 主流程；零新增工具名。
+import { makeReceipt, detectStalls } from './receipt-bus.ts'
+import { HANDOFF_CARD_VERSION, parseHandoffCard, serializeHandoffCard } from './handoff-schema.ts'
+import { needsHumanAttention } from './team-bridge.ts'
+import { renderDeviceInbox } from './cross-device.ts'
+import { appendReceipt, loadReceipts, loadTeamStates, loadDeviceStates } from './v3-store.ts'
 
 // ---------------------------------------------------------------------------
 // 共享收件箱的输入净化与上限：卡片正文/段落是外来输入，落盘后被 list/state
@@ -644,10 +651,38 @@ export function renderInbox(_args: unknown, value: unknown): Array<{ type: 'text
     scanned?: number
     skippedOversize?: string[]
     hits?: Array<{ id: string; agent: string; title: string; project: string; where: 'meta' | 'body' | 'meta+body'; lines: string[] }>
+    receipts?: unknown[]
+    warnings?: Array<{ code: string; cardId: string; detail: string; count?: number }>
+    states?: number | unknown[]
+    attention?: { needed?: boolean; urgent?: unknown; actionableCount?: number; readyCount?: number }
+    view?: { groups?: { needsMe?: unknown[]; mine?: unknown[]; archived?: unknown[]; stale?: unknown[] }; otherDevices?: number }
+    claims?: number
+    cardCount?: number
     error?: unknown
   }
   if (v?.ok !== true) {
     return [{ type: 'text', text: `❌ 收件箱操作失败：${typeof v?.error === 'string' ? v.error : JSON.stringify(v?.error)}` }]
+  }
+  // 0.3 只读三动作渲染面：只报事实计数与告警摘要，坏行跳过如实附注
+  if (v.action === 'v3-receipts') {
+    const warnings = v.warnings ?? []
+    const head = `📜 审计回执 ${(v.receipts ?? []).length} 条｜卡死告警 ${warnings.length} 条｜参与检测卡 ${v.cardCount ?? 0} 张${typeof v.skipped === 'number' && v.skipped > 0 ? `｜坏行跳过 ${v.skipped}` : ''}`
+    const lines = warnings.slice(0, 10).map((w) => `- [${w.code}] ${w.cardId}：${w.detail}`)
+    return [{ type: 'text', text: [head, ...lines].join('\n') }]
+  }
+  if (v.action === 'v3-team') {
+    const a = v.attention ?? {}
+    const head = `👥 团队 worker 状态 ${Array.isArray(v.states) ? v.states.length : 0} 条｜需人 ${a.actionableCount ?? 0}｜就绪 ${a.readyCount ?? 0}${typeof v.skipped === 'number' && v.skipped > 0 ? `｜坏行跳过 ${v.skipped}` : ''}`
+    const urgent = a.needed === true && a.urgent !== undefined && a.urgent !== null
+      ? `最紧急：${JSON.stringify(a.urgent).slice(0, 200)}`
+      : ''
+    return [{ type: 'text', text: [head, urgent].filter(Boolean).join('\n') }]
+  }
+  if (v.action === 'v3-devices') {
+    const g = v.view?.groups ?? {}
+    const head = `📱 设备签收面：需要我接 ${(g.needsMe ?? []).length}｜我已接 ${(g.mine ?? []).length}｜已归档 ${(g.archived ?? []).length}｜已失效 ${(g.stale ?? []).length}｜他设备持有 ${v.view?.otherDevices ?? 0}`
+    const tail = `设备台账：状态 ${typeof v.states === 'number' ? v.states : 0} 张｜接管回执 ${v.claims ?? 0} 条${typeof v.skipped === 'number' && v.skipped > 0 ? `｜坏行跳过 ${v.skipped}` : ''}`
+    return [{ type: 'text', text: [head, tail].join('\n') }]
   }
   // 0.26 triage 接线：置顶/取消置顶/弃置恢复的渲染面（幂等本机视图动作，一句话回执）
   if (v.action === 'pin') {
@@ -1139,6 +1174,33 @@ ${honest}`
         ...(opts?.extras ?? {}),
       },
     }
+    // 0.3 开放交接卡协议 v1（旗舰1）：落卡前把 v1 全量卡 JSON 寄存到 extras.handoffCardV1
+    //（只加字段不改 handoff: 1 语义，老卡/无参响应零协议变化）。用已组装的六段 + 身份字段
+    // 走 parse → serialize（确定性 key 序），不碰卡面语义；先于 writeCard 以便随卡持久化。
+    // fail-open：解析/序列化失败只进 note，绝不影响出卡。
+    let v1Note = ''
+    try {
+      const parsed = parseHandoffCard({
+        version: HANDOFF_CARD_VERSION,
+        id: card.id,
+        createdAt: card.pushed_at,
+        source: { harness: 'dsh', sessionId, machine: hostname() },
+        sections: {
+          goal: sections.goal,
+          files: sections.files,
+          done: sections.done,
+          remaining: sections.remaining,
+          stopped: sections.stopped,
+          warnings: sections.warnings,
+        },
+        extras: { ...card.extras },
+      })
+      const serialized = parsed.ok ? serializeHandoffCard(parsed.card) : parsed
+      if (serialized.ok) card.extras['handoffCardV1'] = serialized.json
+      else v1Note = `开放交接卡 v1 寄存失败（fail-open，出卡不受影响）：${serialized.error}`
+    } catch (e) {
+      v1Note = `开放交接卡 v1 异常（fail-open，出卡不受影响）：${readableError(e)}`
+    }
     const path = writeCard(card, opts?.dir)
     // 物质层第二文件：补丁边车（密钥闸已扫过增补全文；打包管线按尺寸选纯文本/gzip/分块——
     // 超 512KB 不再整份拒带，先压缩、仍超则 480KB 分块，最需要带的时刻也带得走）
@@ -1215,7 +1277,7 @@ ${honest}`
     const bypassNote = secretHits.length > 0 && args.allowSecrets === true
       ? `密钥闸旁路留痕：${secretHits.map((h) => `${h.rule}@${h.section}`).join('；')}`
       : ''
-    const note = [probe.note, ...truncated, ...patchNotes, ...relayNotes, envelopeNote, distillNote, bypassNote, skeleton ? '空壳卡（已确认寄存）' : ''].filter(Boolean).join('；')
+    const note = [probe.note, ...truncated, ...patchNotes, ...relayNotes, envelopeNote, distillNote, v1Note, bypassNote, skeleton ? '空壳卡（已确认寄存）' : ''].filter(Boolean).join('；')
     return {
       ok: true,
       id: card.id,
@@ -1495,6 +1557,35 @@ export function inboxLoad(id: string, opts?: { dir?: string }): InboxLoadResult 
       } catch (e) {
         receiptNote = `延续回执生成异常（fail-open，取件不受影响）：${readableError(e)}`
       }
+    }
+    // 0.3 审计回执（旗舰5）：取件即记一条结构化 Receipt 落 <HANDOFF_HOME>/v3/receipts.jsonl，
+    // 与 0.26 延续回执卡并存（互不替代、各自独立失败）。who/machine=本机 hostname，
+    // action=take，cardId=源卡 id，delivered/confirmed=true（取件即已投递且确认）。
+    // fail-open 硬纪律：任何失败只进 receiptNote 附注，绝不拦取件、绝不回滚搬移。
+    const appendNote = (text: string): void => {
+      receiptNote = receiptNote === undefined ? text : `${receiptNote}；${text}`
+    }
+    try {
+      const machine = hostname()
+      const audit = makeReceipt({
+        cardId: card.id,
+        who: machine,
+        machine,
+        reader: 'handoff_inbox',
+        action: 'take',
+        delivered: true,
+        confirmed: true,
+      })
+      if (audit.ok) {
+        const appended = appendReceipt(audit.receipt, opts?.dir)
+        appendNote(appended.ok
+          ? `0.3 审计回执已落账：${audit.receipt.id}`
+          : `0.3 审计回执落账失败（fail-open，取件不受影响）：${appended.error}`)
+      } else {
+        appendNote(`0.3 审计回执生成失败（fail-open，取件不受影响）：${audit.error}`)
+      }
+    } catch (e) {
+      appendNote(`0.3 审计回执异常（fail-open，取件不受影响）：${readableError(e)}`)
     }
     // 吸收回执：memory 轴卡取件即「记忆已随卡注入」——正向生命周期事件（闭集
     // 'memory-absorbed'），取件方按建议加载段吸收的账本留痕；detail 不落卡正文
@@ -1910,19 +2001,55 @@ export type InboxSearchValue =
   | { ok: true; action: 'search'; query: string; includeBody: boolean; scanned: number; skippedOversize: string[]; hits: InboxSearchHitRow[]; error?: string }
   | { ok: false; action: 'search'; error: string }
 
+/** 0.3 只读 action 的规范返回面（fail-open：台账坏/缺席一律 ok:true + 空，不编造）。
+ * 行类型一律 type 别名 + 全 JsonValue 字段（interface 无隐式索引签名，过不了 defineTool 输出契约）。 */
+type V3ReceiptRow = {
+  id: string; cardId: string; who: string; when: string; machine: string; reader: string;
+  action: string; delivered: boolean; confirmed: boolean; resultRef?: string; dropped: string[]
+}
+type V3WarningRow = { code: string; cardId: string; detail: string; receiptIds: string[]; count?: number }
+type V3TeamStateRow = {
+  teamId: string; workerId: string; role: string; status: string; updatedAt: string;
+  question?: string; refs?: string[]
+}
+type V3AttentionRow = {
+  ok: boolean; needed?: boolean; urgent?: V3TeamStateRow | null; urgentSourceIndex?: number;
+  actionableCount?: number; readyCount?: number; skipped?: number; error?: string
+}
+type V3DeviceItemRow = { id: string; title: string; source: string; updatedAt: number; state: string }
+type V3DeviceViewRow = {
+  ok: boolean
+  device?: { id: string; kind?: string; label?: string }
+  groups?: { needsMe: V3DeviceItemRow[]; mine: V3DeviceItemRow[]; archived: V3DeviceItemRow[]; stale: V3DeviceItemRow[] }
+  total?: number; skipped?: number; otherDevices?: number; error?: string
+}
+
+export type InboxV3ReceiptsValue =
+  | { ok: true; action: 'v3-receipts'; receipts: V3ReceiptRow[]; warnings: V3WarningRow[]; skipped: number; cardCount: number }
+  | { ok: false; action: 'v3-receipts'; error: string }
+
+export type InboxV3TeamValue =
+  | { ok: true; action: 'v3-team'; states: V3TeamStateRow[]; attention: V3AttentionRow; skipped: number }
+  | { ok: false; action: 'v3-team'; error: string }
+
+export type InboxV3DevicesValue =
+  | { ok: true; action: 'v3-devices'; view: V3DeviceViewRow; states: number; claims: number; skipped: number }
+  | { ok: false; action: 'v3-devices'; error: string }
+
 /** 注册 handoff_inbox 工具 */
 export function registerInboxTool(ctx: Context): void {
   ctx.tools.register(defineTool({
     name: 'handoff_inbox',
-    description: '交接卡片收件箱：action=list 列 ~/.handoff/pending/ 待取件（id/来源/项目/时间）；action=load + id 取件（消费即弃，卡片移到 archived/，随卡消费机器信封，附 git 核验 MISMATCH/UNAVAILABLE 警告与四态覆盖率；卡带仓库基线 baseline 时输出 clone → checkout → apply → 跑测试四步恢复指引；memory 轴卡输出「记忆已随卡注入」吸收提示）；action=show + id 只读看卡（不消费、不搬盘，附机器锚点 anchor；默认不回读原文）；action=history 按 project 或 cwd 回查 archived/ 已归档卡（卡链检索：id/标题/寄存时刻/停点摘要/接替 supersedes，时间正序尾 50 条）；action=pin / unpin + id 置顶/取消置顶（本机视图 sidecar，收件箱列表置顶展示；卡被取件或弃置后置顶自动失效，不报错）；action=restore + id 弃置恢复（archived/ 整卡按 dismiss 同一清单反向搬回 pending/ 重新可取件；pending 已有同名文件时拒绝覆盖）；action=search + q 检索待取件（编号/标题/来源/项目子串匹配；includeBody:true 时逐卡读 .md 全文匹配并给命中行摘要，量级为几十毫秒级线性扫）。show 带 withContext N（正整数，默认 0 关）时按卡内指针从源会话按 seq 回读尾部 N 条原文（单次上限 50、越界/不可读诚实报错）——原文永不进卡，只在此显式授权时临时读取。返回 { ok, ... } 规范值。',
+    description: '交接卡片收件箱：action=list 列 ~/.handoff/pending/ 待取件（id/来源/项目/时间）；action=load + id 取件（消费即弃，卡片移到 archived/，随卡消费机器信封，附 git 核验 MISMATCH/UNAVAILABLE 警告与四态覆盖率；卡带仓库基线 baseline 时输出 clone → checkout → apply → 跑测试四步恢复指引；memory 轴卡输出「记忆已随卡注入」吸收提示）；action=show + id 只读看卡（不消费、不搬盘，附机器锚点 anchor；默认不回读原文）；action=history 按 project 或 cwd 回查 archived/ 已归档卡（卡链检索：id/标题/寄存时刻/停点摘要/接替 supersedes，时间正序尾 50 条）；action=pin / unpin + id 置顶/取消置顶（本机视图 sidecar，收件箱列表置顶展示；卡被取件或弃置后置顶自动失效，不报错）；action=restore + id 弃置恢复（archived/ 整卡按 dismiss 同一清单反向搬回 pending/ 重新可取件；pending 已有同名文件时拒绝覆盖）；action=search + q 检索待取件（编号/标题/来源/项目子串匹配；includeBody:true 时逐卡读 .md 全文匹配并给命中行摘要，量级为几十毫秒级线性扫）。show 带 withContext N（正整数，默认 0 关）时按卡内指针从源会话按 seq 回读尾部 N 条原文（单次上限 50、越界/不可读诚实报错）——原文永不进卡，只在此显式授权时临时读取。0.3 只读三动作：v3-receipts 读 v3/receipts.jsonl 审计回执 + 卡死告警；v3-team 读 v3/team.jsonl 团队 worker 状态 + 需人判定；v3-devices 读 v3/devices.jsonl 设备状态 + 四分组签收面（均只读、台账缺席返回空态不编造）。返回 { ok, ... } 规范值。',
     parameters: {
-      action: { type: 'string', required: true, enum: ['list', 'load', 'show', 'history', 'pin', 'unpin', 'restore', 'search'], description: 'list 列待取件；load 取件（消费即弃）；show 只读看卡（默认不回读原文）；history 卡链检索（查 archived/）；pin/unpin 置顶开关；restore 弃置恢复（archived→pending）；search 检索待取件' },
+      action: { type: 'string', required: true, enum: ['list', 'load', 'show', 'history', 'pin', 'unpin', 'restore', 'search', 'v3-receipts', 'v3-team', 'v3-devices'], description: 'list 列待取件；load 取件（消费即弃）；show 只读看卡（默认不回读原文）；history 卡链检索（查 archived/）；pin/unpin 置顶开关；restore 弃置恢复（archived→pending）；search 检索待取件；v3-receipts/v3-team/v3-devices 只读 0.3 台账视图' },
       id: { type: 'string', description: 'load/show/restore 必填：卡片 id；pin/unpin：卡片 id' },
       project: { type: 'string', description: 'history：按项目名过滤 archived/ 卡（与 cwd 同时给则为 AND）' },
       cwd: { type: 'string', description: 'history：按工作目录过滤 archived/ 卡（与 project 同时给则为 AND）' },
       q: { type: 'string', description: 'search 必填：查询词（空串回空命中，不做全量枚举）' },
       includeBody: { type: 'boolean', description: 'search：true 时逐卡读 .md 全文匹配并给命中行摘要（缺省只匹配编号/标题/来源/项目元字段）' },
       withContext: { type: 'number', description: 'show 专用：显式授权回读源会话尾部 N 条原文（正整数，默认 0 关；单次上限 50）——卡里只存指针，原文永不进卡' },
+      device: { type: 'string', description: 'v3-devices 专用：本设备 id（缺省用本机 hostname）——只决定四分组归属，不驱动任何设备' },
     },
     output: {
       schema: {
@@ -1951,12 +2078,20 @@ export function registerInboxTool(ctx: Context): void {
           scanned: { type: 'number', description: 'search：实际扫描的卡数' },
           hits: { type: 'json', description: 'search：命中清单 [{ id, agent, title, project, where, lines }]（where=meta/body/meta+body；lines=正文命中行摘要）' },
           skippedOversize: { type: 'json', description: 'search：因尺寸闸跳过正文扫描的卡 id（诚实暴露，不静默漏）' },
+          receipts: { type: 'json', description: 'v3-receipts：v3/receipts.jsonl 的审计回执清单' },
+          warnings: { type: 'json', description: 'v3-receipts：detectStalls 的卡死告警清单' },
+          states: { type: 'json', description: 'v3-team：v3/team.jsonl 的团队 worker 状态清单' },
+          attention: { type: 'json', description: 'v3-team：needsHumanAttention 的需人判定' },
+          view: { type: 'json', description: 'v3-devices：renderDeviceInbox 的四分组签收面' },
+          cardCount: { type: 'number', description: 'v3-receipts：参与卡死检测的 pending 卡数' },
+          claims: { type: 'number', description: 'v3-devices：v3/devices.jsonl 的接管回执条数' },
+          skipped: { type: 'number', description: 'v3-*：台账坏行跳过数（坏行不遮蔽整屏）' },
           error: { type: 'json', description: '失败原因' },
         },
       },
       render: renderInbox,
     },
-    async execute(args: { action?: string; id?: string; project?: string; cwd?: string; q?: string; includeBody?: boolean; withContext?: number }, exec: { agent?: Agent; signal?: AbortSignal }) {
+    async execute(args: { action?: string; id?: string; project?: string; cwd?: string; q?: string; includeBody?: boolean; withContext?: number; device?: string }, exec: { agent?: Agent; signal?: AbortSignal }) {
       if (args.action === 'list') return inboxList()
       if (args.action === 'show') {
         // 显式授权才回读（withContext 默认 0 = 关）；lookupSession 从 ctx.root 防御式取，
@@ -2018,7 +2153,114 @@ export function registerInboxTool(ctx: Context): void {
         }
         return result
       }
-      return { ok: false, error: `未知 action：${String(args.action)}（支持 list / load / show / history / pin / unpin / restore / search）` }
+      // 0.3 只读三动作：直接消费 v3-store 台账 + 对应纯函数，全程只读、fail-open。
+      // 台账不存在 = ok:true + 空清单（不编告警）；坏行跳过计数如实带出。
+      if (args.action === 'v3-receipts') {
+        const loaded = loadReceipts()
+        if (!loaded.ok) {
+          const out: InboxV3ReceiptsValue = { ok: false, action: 'v3-receipts', error: loaded.error }
+          return out
+        }
+        const listed = inboxList()
+        const cards = listed.ok ? listed.cards.map((c) => ({ id: c.id, createdAt: c.pushed_at })) : []
+        const stalled = detectStalls(cards, loaded.receipts)
+        const out: InboxV3ReceiptsValue = stalled.ok
+          ? {
+              ok: true,
+              action: 'v3-receipts',
+              receipts: loaded.receipts.map((r) => ({ ...r })),
+              warnings: stalled.warnings.map((w) => ({ ...w })),
+              skipped: loaded.skipped,
+              cardCount: cards.length,
+            }
+          : { ok: false, action: 'v3-receipts', error: stalled.error }
+        return out
+      }
+      if (args.action === 'v3-team') {
+        const loaded = loadTeamStates()
+        if (!loaded.ok) {
+          const out: InboxV3TeamValue = { ok: false, action: 'v3-team', error: loaded.error }
+          return out
+        }
+        const attention = needsHumanAttention(loaded.states)
+        const attentionRow: V3AttentionRow = attention.ok
+          ? {
+              ok: true,
+              needed: attention.needed,
+              urgent: attention.urgent === null ? null : { ...attention.urgent },
+              urgentSourceIndex: attention.urgentSourceIndex,
+              actionableCount: attention.actionableCount,
+              readyCount: attention.readyCount,
+              skipped: attention.skipped,
+            }
+          : { ok: false, error: attention.error }
+        const out: InboxV3TeamValue = attention.ok
+          ? {
+              ok: true,
+              action: 'v3-team',
+              states: loaded.states.map((s) => ({ ...s })),
+              attention: attentionRow,
+              skipped: loaded.skipped,
+            }
+          : { ok: false, action: 'v3-team', error: attention.error }
+        return out
+      }
+      if (args.action === 'v3-devices') {
+        const device = typeof args.device === 'string' && args.device.trim() !== '' ? args.device.trim() : hostname()
+        const stored = loadDeviceStates()
+        let cards: unknown[] = []
+        if (stored.ok) {
+          const byId = new Map(stored.cards.map((c) => [c.id, c]))
+          const listed = inboxList()
+          cards = (listed.ok ? listed.cards : []).map((p) => {
+            const s = byId.get(p.id)
+            if (s !== undefined) {
+              return {
+                id: p.id,
+                title: p.title || p.id,
+                source: p.from,
+                updatedAt: s.updatedAt,
+                state: s.state,
+                ...(s.takenBy !== undefined ? { takenBy: s.takenBy } : {}),
+                ...(s.acknowledgedBy !== undefined ? { acknowledgedBy: s.acknowledgedBy } : {}),
+              }
+            }
+            return { id: p.id, title: p.title || p.id, source: p.from, state: 'delivered' }
+          })
+        }
+        const view = renderDeviceInbox(cards, device)
+        const viewRow: V3DeviceViewRow = view.ok
+          ? {
+              ok: true,
+              device: {
+                id: view.device.id,
+                ...(view.device.kind !== undefined ? { kind: view.device.kind } : {}),
+                ...(view.device.label !== undefined ? { label: view.device.label } : {}),
+              },
+              groups: {
+                needsMe: view.groups.needsMe.map((i) => ({ ...i })),
+                mine: view.groups.mine.map((i) => ({ ...i })),
+                archived: view.groups.archived.map((i) => ({ ...i })),
+                stale: view.groups.stale.map((i) => ({ ...i })),
+              },
+              total: view.total,
+              skipped: view.skipped,
+              otherDevices: view.otherDevices,
+            }
+          : { ok: false, error: view.error }
+        const out: InboxV3DevicesValue = view.ok
+          ? {
+              ok: true,
+              action: 'v3-devices',
+              view: viewRow,
+              states: stored.ok ? stored.cards.length : 0,
+              claims: stored.ok ? stored.claims.length : 0,
+              skipped: stored.ok ? stored.skipped : 0,
+            }
+          : { ok: false, action: 'v3-devices', error: view.error }
+        return out
+      }
+      return { ok: false, error: `未知 action：${String(args.action)}（支持 list / load / show / history / pin / unpin / restore / search / v3-receipts / v3-team / v3-devices）` }
     },
   }))
 }

@@ -4239,10 +4239,104 @@ export declare function previewSharePackage(raw: unknown): PreviewShareResult;
 /** 校验后再落地：返回成卡数据载荷（不写盘、不调工具、不执行包内内容） */
 export declare function landSharePackage(pkg: unknown, target: ShareLandTarget): LandShareResult;
 //#endregion
+//#region src/v3-store.d.ts
+/** 三类台账文件名（单一出处） */
+export declare const V3_RECEIPTS_FILE = "receipts.jsonl";
+export declare const V3_TEAM_FILE = "team.jsonl";
+export declare const V3_DEVICES_FILE = "devices.jsonl";
+/** 单文件尺寸闸（8MB）：读侧有界，避免台账被撑爆后拖垮宿主（parseLedger 单行也有 8KB 闸） */
+export declare const V3_FILE_MAX_BYTES: number;
+/** v3 目录名（位于 HANDOFF_HOME 下，与 pending/ / archived/ 同级） */
+export declare const V3_DIR_NAME = "v3";
+/** v3 目录路径：<HANDOFF_HOME>/v3/（resolveHome 同款解析，dir 优先 → HANDOFF_HOME → ~/.handoff） */
+export declare function v3Dir(dir?: string): string;
+export declare function receiptsPath(dir?: string): string;
+export declare function teamPath(dir?: string): string;
+export declare function devicesPath(dir?: string): string;
+type V3AppendResult = {
+  ok: true;
+  path: string;
+  bytes: number;
+} | {
+  ok: false;
+  error: string;
+};
+type V3LoadReceiptsResult = {
+  ok: true;
+  receipts: Receipt[];
+  skipped: number;
+  path: string;
+} | {
+  ok: false;
+  error: string;
+};
+type V3LoadTeamResult = {
+  ok: true;
+  states: TeamWorkerState[];
+  skipped: number;
+  path: string;
+} | {
+  ok: false;
+  error: string;
+};
+type V3LoadDevicesResult = {
+  ok: true;
+  cards: CrossDeviceCard[];
+  claims: ClaimReceipt[];
+  skipped: number;
+  path: string;
+} | {
+  ok: false;
+  error: string;
+};
+/** 追加一条审计回执（receipt-bus 的 Receipt；经 appendLedgerLine 规范化/消毒） */
+export declare function appendReceipt(receipt: unknown, dir?: string): V3AppendResult;
+/** 读取全部审计回执（坏行跳过计数；文件不存在 = ok:true + 空） */
+export declare function loadReceipts(dir?: string): V3LoadReceiptsResult;
+/** 追加一条团队 worker 状态快照 */
+export declare function appendTeamState(state: unknown, dir?: string): V3AppendResult;
+/** 读取全部团队状态（坏行跳过计数；可直接喂 needsHumanAttention / mergeTeamStates） */
+export declare function loadTeamStates(dir?: string): V3LoadTeamResult;
+/** 设备台账行：带 kind 判别（card=CrossDeviceCard / claim=ClaimReceipt） */
+type DeviceRecord = ({
+  kind: 'card';
+} & CrossDeviceCard) | ({
+  kind: 'claim';
+} & ClaimReceipt);
+/**
+ * 追加一条设备状态（CrossDeviceCard / ClaimReceipt，自动打 kind 判别）。
+ * 裸形态也接受：有 state + updatedAt → card，有 deviceId + at → claim。
+ */
+export declare function appendDeviceState(record: unknown, dir?: string): V3AppendResult;
+/** 读取设备台账（拆成 card 状态与 claim 回执两栏；坏行跳过计数） */
+export declare function loadDeviceStates(dir?: string): V3LoadDevicesResult;
+//#endregion
+//#region src/v3-view.d.ts
+/** 轻量 HTML 转义（与 client.ts escHtml 同口径：& < > " ' 全转义） */
+export declare function escHtml(v: unknown): string;
+/** 决策条：把 v3/decision 的 buildDecisionBasis 输出渲染成一条可操作提示 */
+export declare function renderDecisionStrip(decision: unknown): string;
+/** 团队面板：needsHumanAttention + mergeTeamStates 的可读视图（无数据时如实空态） */
+export declare function renderTeamPanel(attention: unknown, merged: unknown): string;
+/** 设备签收面：renderDeviceInbox 的四分组只读视图 */
+export declare function renderDeviceConsole(view: unknown): string;
+/** 漂移报告摘要：memory-drift 的 markdown/json 报告以纯文本区块呈现（已由模块消毒） */
+export declare function renderDriftBlock(reportMd: unknown): string;
+/** 0.3 汇总控制台：把多路数据拼成一个自包含 HTML 片段 */
+export declare function renderV3Console(parts: {
+  decision?: unknown;
+  team?: {
+    attention?: unknown;
+    merged?: unknown;
+  };
+  devices?: unknown;
+  drift?: unknown;
+}): string;
+//#endregion
 //#region src/index.d.ts
 export declare const name = "dsh-takeover";
 export declare const inject: string[];
 export declare function apply(ctx: Context): void;
 //#endregion
-export type { AbsorbArgs, AbsorbDeps, AbsorbEntry, AbsorbResult, AbsorbTargetDef, AddressBucket, AddressedRow, AlmanacLifeboatTarget, AlmanacRelayStats, AlmanacStats, AppendResult, ApplyResult, AutoUpgradeSnapshotOpts, AutoUpgradeSnapshotValue, BackupEntryBlob, BackupManifestRead, BackupResult, BackupRow, CardAxis, CardPayload, ChainStep, ClaimReceipt, ClaimRecord, ClaimState, ConfigCardPayload, ConfigCardResult, ConsumeDistillResult, ContexthealthAction, ContexthealthLevel, ContexthealthProjection, ContexthealthReport, CrossDeviceCard, DeviceInboxGroups, DeviceInboxItem, DeviceInboxView, DeviceInput, DeviceRef, DeviceState, DistillProduceResult, DoctorIssue, DoctorKind, DoctorReport, DoctorSeverity, DriftHint, DriftReport, DryRunResult, DshNativeCardStub, EnvBackupStateFile, FlightStamp, FlightVerdict, FlightcheckCheck, FlightcheckOptions, FlightcheckResult, FlightcheckSections, ForeignCandidate, ForeignEnv, ForeignListResult, ForeignListRow, ForeignPreviewResult, ForeignProvider, ForeignReadArgs, ForeignReadResult, ForeignReaders, ForeignResolve, ForeignSkeleton, ForeignSummary, ForeignTurn, HandoffAdapterResult, HandoffAnchorV1, HandoffCardV1, HandoffDiffEntry, HandoffDiffResult, HandoffParseOk, HandoffParseResult, HandoffSectionsV1, HandoffSerializeResult, HandoffSignatureV1, HandoffSourceV1, HandoffValidationResult, HandoffViolation, HippoImportRunResult, HippoLedgerEntry, HippoRunner, HippoSidecarInfo, HistoryItem, InboxHistoryResult, InboxItem, InboxListResult, InboxLoadResult, InboxSearchHit, InboxSearchOptions, InboxSearchResult, InjectArgs, InjectDeps, InjectPlan, InjectPlanItem, InjectPlanResult, InjectResult, InjectTargetDef, LedgerCounts, LedgerWindow, LiveSessionsLike, MakeReceiptParams, MakeReceiptResult, ManifestFileRow, MemoryEntry, MemoryPushArgs, MemoryPushResult, MemorySnapshot, MemorySourceDef, MemorySourceRow, MemoryStoreDef, MemoryStoreEntry, MergeResult, OutboundTarget, ParseResult, PendingRow, PreflightCard, PreflightCheck, PreflightCheckState, PreflightInput, PreflightKind, PreflightVerdict, PreflightWound, ProbeResult, ProduceSnapshotOptions, ProviderRow, PushArgs, PushResult, Receipt, ReceiptCardResult, ReceiptDeps, ReceiptEvidence, ReceiptExtras, RelayChain, RelayLedger, RelayLedgerRecord, RenderReceiptResult, RepoBaseline, RescueDiff, RescueSnapshot, RestoreDiffRow, RestoreResult, ResumeSkillSpec, ScopeFile, SessionControllerLike, SessionFacts, ShareCardInput, ShareManifest, SharePackage, StallCard, StallOptions, StallResult, StallWarning, StoreEntriesRead, SyncConfig, SyncOutcome, SyncStatus, TakeoverMode, TakeoverOutcome, TakeoverState, TakeoverSwitches, TeamWorkerState, TeamWorkerStatus, TimingResult, ToDshResult, Trust, UnjoinedRow, VerifyFacts, ZombieEntry };
+export type { AbsorbArgs, AbsorbDeps, AbsorbEntry, AbsorbResult, AbsorbTargetDef, AddressBucket, AddressedRow, AlmanacLifeboatTarget, AlmanacRelayStats, AlmanacStats, AppendResult, ApplyResult, AutoUpgradeSnapshotOpts, AutoUpgradeSnapshotValue, BackupEntryBlob, BackupManifestRead, BackupResult, BackupRow, CardAxis, CardPayload, ChainStep, ClaimReceipt, ClaimRecord, ClaimState, ConfigCardPayload, ConfigCardResult, ConsumeDistillResult, ContexthealthAction, ContexthealthLevel, ContexthealthProjection, ContexthealthReport, CrossDeviceCard, DeviceInboxGroups, DeviceInboxItem, DeviceInboxView, DeviceInput, DeviceRecord, DeviceRef, DeviceState, DistillProduceResult, DoctorIssue, DoctorKind, DoctorReport, DoctorSeverity, DriftHint, DriftReport, DryRunResult, DshNativeCardStub, EnvBackupStateFile, FlightStamp, FlightVerdict, FlightcheckCheck, FlightcheckOptions, FlightcheckResult, FlightcheckSections, ForeignCandidate, ForeignEnv, ForeignListResult, ForeignListRow, ForeignPreviewResult, ForeignProvider, ForeignReadArgs, ForeignReadResult, ForeignReaders, ForeignResolve, ForeignSkeleton, ForeignSummary, ForeignTurn, HandoffAdapterResult, HandoffAnchorV1, HandoffCardV1, HandoffDiffEntry, HandoffDiffResult, HandoffParseOk, HandoffParseResult, HandoffSectionsV1, HandoffSerializeResult, HandoffSignatureV1, HandoffSourceV1, HandoffValidationResult, HandoffViolation, HippoImportRunResult, HippoLedgerEntry, HippoRunner, HippoSidecarInfo, HistoryItem, InboxHistoryResult, InboxItem, InboxListResult, InboxLoadResult, InboxSearchHit, InboxSearchOptions, InboxSearchResult, InjectArgs, InjectDeps, InjectPlan, InjectPlanItem, InjectPlanResult, InjectResult, InjectTargetDef, LedgerCounts, LedgerWindow, LiveSessionsLike, MakeReceiptParams, MakeReceiptResult, ManifestFileRow, MemoryEntry, MemoryPushArgs, MemoryPushResult, MemorySnapshot, MemorySourceDef, MemorySourceRow, MemoryStoreDef, MemoryStoreEntry, MergeResult, OutboundTarget, ParseResult, PendingRow, PreflightCard, PreflightCheck, PreflightCheckState, PreflightInput, PreflightKind, PreflightVerdict, PreflightWound, ProbeResult, ProduceSnapshotOptions, ProviderRow, PushArgs, PushResult, Receipt, ReceiptCardResult, ReceiptDeps, ReceiptEvidence, ReceiptExtras, RelayChain, RelayLedger, RelayLedgerRecord, RenderReceiptResult, RepoBaseline, RescueDiff, RescueSnapshot, RestoreDiffRow, RestoreResult, ResumeSkillSpec, ScopeFile, SessionControllerLike, SessionFacts, ShareCardInput, ShareManifest, SharePackage, StallCard, StallOptions, StallResult, StallWarning, StoreEntriesRead, SyncConfig, SyncOutcome, SyncStatus, TakeoverMode, TakeoverOutcome, TakeoverState, TakeoverSwitches, TeamWorkerState, TeamWorkerStatus, TimingResult, ToDshResult, Trust, UnjoinedRow, V3AppendResult, V3LoadDevicesResult, V3LoadReceiptsResult, V3LoadTeamResult, VerifyFacts, ZombieEntry };
 //# sourceMappingURL=index.d.ts.map

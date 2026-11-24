@@ -280,3 +280,19 @@ export {
   buildSharePackage, previewSharePackage, landSharePackage, sanitizeShareText, shareChecksumOf,
 } from './handoff-share.ts'
 export type { SharePackage, ShareManifest, ShareCardInput } from './handoff-share.ts'
+// 0.3 持久化层（HANDOFF_HOME/v3/ 三类 JSONL 台账）：纯 IO 包装 + fail-open，
+// 接线在 server 的 v3 只读端点与 tools 的 v3-* 只读 action；对外导出便于脚本直接 import。
+export {
+  V3_DIR_NAME, V3_RECEIPTS_FILE, V3_TEAM_FILE, V3_DEVICES_FILE, V3_FILE_MAX_BYTES,
+  v3Dir, receiptsPath, teamPath, devicesPath,
+  appendReceipt, loadReceipts,
+  appendTeamState, loadTeamStates,
+  appendDeviceState, loadDeviceStates,
+} from './v3-store.ts'
+export type {
+  V3AppendResult, V3LoadReceiptsResult, V3LoadTeamResult, V3LoadDevicesResult, DeviceRecord,
+} from './v3-store.ts'
+// 0.3 UI 渲染层（纯函数 HTML，零依赖；用于决策条/团队面板/设备签收面/漂移摘要）
+export {
+  escHtml, renderDecisionStrip, renderTeamPanel, renderDeviceConsole, renderDriftBlock, renderV3Console,
+} from './v3-view.ts'

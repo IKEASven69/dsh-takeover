@@ -46,9 +46,10 @@ import { aggregateLedger, type RelayLedger } from './relayledger.ts'
 import { assessForeignTakeover, type PreflightCard } from './preflight.ts'
 // 0.3 战略版：只读端点消费的纯函数模块（fail-open，不写盘）
 import { buildDecisionBasis } from './timing-economics.ts'
-import { renderDeviceInbox } from './cross-device.ts'
+import { renderDeviceInbox, type CrossDeviceCard } from './cross-device.ts'
 import { detectStalls } from './receipt-bus.ts'
-import { needsHumanAttention } from './team-bridge.ts'
+import { mergeTeamStates, needsHumanAttention } from './team-bridge.ts'
+import { loadDeviceStates, loadReceipts, loadTeamStates } from './v3-store.ts'
 
 function sendJson(response: ServerResponse, code: number, body: unknown): void {
   response.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
@@ -1213,40 +1214,85 @@ export function registerTakeoverRoutes(
             }
             return
           }
-          // v3/devices：把收件箱 pending 映射成跨设备只读签收视图（四分组）
+          // v3/devices：把收件箱 pending 映射成跨设备只读签收视图（四分组），
+          // 再叠加 v3/devices.jsonl 的已落状态（同 id 优先用台账里的 state / takenBy）——
+          // 台账读失败按 fail-open 当作无覆盖，现状视图照常返回。
           if (action === 'devices') {
             void stateBody().then(
               (state) => {
                 const device = q.get('device') ?? 'local'
-                const cards = (state.pending ?? []).map((p) => ({
-                  id: p.id,
-                  title: p.title || p.preview || p.id,
-                  source: p.agent,
-                  updatedAt: p.pushedAt,
-                  state: 'delivered' as const,
-                }))
+                const stored = loadDeviceStates()
+                const byId = new Map<string, CrossDeviceCard>()
+                if (stored.ok) for (const c of stored.cards) byId.set(c.id, c)
+                const cards = (state.pending ?? []).map((p) => {
+                  const s = byId.get(p.id)
+                  if (s !== undefined) {
+                    return {
+                      id: p.id,
+                      title: p.title || p.preview || p.id,
+                      source: p.agent,
+                      updatedAt: s.updatedAt,
+                      state: s.state,
+                      ...(s.takenBy !== undefined ? { takenBy: s.takenBy } : {}),
+                      ...(s.acknowledgedBy !== undefined ? { acknowledgedBy: s.acknowledgedBy } : {}),
+                    }
+                  }
+                  return {
+                    id: p.id,
+                    title: p.title || p.preview || p.id,
+                    source: p.agent,
+                    updatedAt: p.pushedAt,
+                    state: 'delivered' as const,
+                  }
+                })
                 sendJson(response, 200, renderDeviceInbox(cards, device))
               },
               (error: unknown) => { sendJson(response, 200, { ok: false, error: error instanceof Error ? error.message : String(error) }) },
             )
             return
           }
-          // v3/stalls：交付卡死检测（goal 超期 / 重复投递 / confirm 超时）——需 receipts 数据源，
-          // 当前插件尚无 receipt 台账落盘，如实返回「数据源缺席」而非编造告警。
+          // v3/stalls：交付卡死检测（goal 超期 / 重复投递 / confirm 超时）。
+          // 回执台账由取件热路径 + v3-store 落盘；pending 卡来自 stateBody。
+          // 台账不存在 = ok:true + 空告警（不编造）；缺 roundsStarted 就不报 goal_stalled，
+          // 只有 receipts 能证明的 duplicate_delivery / confirm_timeout 才如实产出。
           if (action === 'stalls') {
-            sendJson(response, 200, {
-              ok: false,
-              error: '交付回执台账尚未落盘（0.3 数据面就绪、写路径接线待后续版本）——不编造卡死告警',
-              capability: 'detectStalls',
-            })
+            void stateBody().then(
+              (state) => {
+                const receipts = loadReceipts()
+                if (!receipts.ok) {
+                  sendJson(response, 200, { ok: false, error: receipts.error, capability: 'detectStalls' })
+                  return
+                }
+                const cards = (state.pending ?? []).map((p) => ({
+                  id: p.id,
+                  ...(p.preview !== '' ? { goal: p.preview } : {}),
+                  createdAt: p.pushedAt,
+                }))
+                const stalled = detectStalls(cards, receipts.receipts)
+                sendJson(response, 200, stalled.ok
+                  ? { ...stalled, cards: cards.length, receipts: receipts.receipts.length, skipped: receipts.skipped }
+                  : stalled)
+              },
+              (error: unknown) => { sendJson(response, 200, { ok: false, error: error instanceof Error ? error.message : String(error) }) },
+            )
             return
           }
-          // v3/team：团队接管状态——需团队 worker 状态数据源（官方 team 编排未接入），如实缺省
+          // v3/team：团队接管状态——读 v3/team.jsonl 的 worker 快照，喂 needsHumanAttention +
+          // mergeTeamStates 出真实团队视图。无数据 = ok:true + 空列表（不是 error）。
           if (action === 'team') {
+            const loaded = loadTeamStates()
+            if (!loaded.ok) {
+              sendJson(response, 200, { ok: false, error: loaded.error, capability: 'needsHumanAttention' })
+              return
+            }
+            const attention = needsHumanAttention(loaded.states)
+            const merged = mergeTeamStates(loaded.states)
             sendJson(response, 200, {
-              ok: false,
-              error: '团队 worker 状态尚未接入（0.3 翻译层就绪、状态源待官方 team API）——不编造团队告警',
-              capability: 'needsHumanAttention',
+              ok: true,
+              attention,
+              merged,
+              skipped: loaded.skipped,
+              ...(loaded.states.length === 0 ? { note: '团队 worker 状态台账为空（如实空态，不编造告警）' } : {}),
             })
             return
           }
