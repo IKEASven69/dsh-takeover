@@ -66,6 +66,8 @@ import {
   uiNavigatorOf,
 } from './browser-view.ts'
 import type { OutboundTarget, SessionListBody, SessionPreviewBody, SessionRow } from './browser-view.ts'
+// 0.3 爆款点：可视化抢救报告（纯函数 HTML，模块内已全量转义）——抢出成功后就地呈现
+import { renderRescueReport } from './rescue-report.ts'
 
 /** 卡片渲染语言（跟随宿主 active locale；未登记语言回退 zh）。
  * 导出——报告纯函数按 lang 出 <html lang> 与文案注入，单测两套词典都要能过。 */
@@ -3991,11 +3993,14 @@ export function WorkspaceBody({ t, locale, navigate, chrome, sessionId, showHelp
   // 不出现）；响应带全量 state 就地采纳（provider/sync 端点同款），同步结果随通知横幅如实带出。
   // 0.27 功能1：sections 是六段预览确认后的编辑稿；缺省走事件流兜底（旧行为零变化）
   const [lifeboatBusy, setLifeboatBusy] = useState(false)
+  // 0.3 爆款点：抢救成功后的可视化报告（模块内已全量转义，dangerouslySetInnerHTML 安全）
+  const [rescueHtml, setRescueHtml] = useState<string | null>(null)
   const lifeboatDirect = (sections?: HandoffPreviewData['sections']): void => {
     if (lifeboatBusy || sessionId === undefined || sessionId === '') return
     setLifeboatBusy(true)
     const gen = ++generationRef.current
-    void post<{ ok: true; id: string; detail?: string; synced?: { ok: boolean; detail?: string; error?: string }; state?: TakeoverState } | { ok: false; error: string; code?: string }>(
+    const startedAt = Date.now()
+    void post<{ ok: true; id: string; detail?: string; synced?: { ok: boolean; detail?: string; error?: string }; state?: TakeoverState; rescue?: { snapshot: unknown; plan: unknown; signal: string } } | { ok: false; error: string; code?: string }>(
       '/dsh-takeover/lifeboat',
       { sessionId, ...(sections !== undefined ? { sections } : {}) },
     )
@@ -4003,6 +4008,20 @@ export function WorkspaceBody({ t, locale, navigate, chrome, sessionId, showHelp
         if (gen !== generationRef.current) return
         if (!r.ok) throw codedError(r.code, r.error)
         if (r.state !== undefined) { setState(r.state); setError(null) }
+        // 0.3 可视化抢救报告：服务端给了 rescue 数据源才渲染，缺则不开（fail-open 不编）
+        if (r.rescue !== undefined) {
+          try {
+            setRescueHtml(renderRescueReport(r.rescue.snapshot, undefined, {
+              plan: r.rescue.plan,
+              id: r.id,
+              lang,
+              elapsedMs: Date.now() - startedAt,
+              sections,
+              synced: r.synced?.ok === true,
+              syncError: r.synced?.ok === false ? r.synced.error : undefined,
+            }))
+          } catch { setRescueHtml(null) }
+        }
         // 抢出成功即绿；随卡同步失败是「有产出但要接手」的降级——按待确认黄如实出（不冒充全绿）
         const syncedOk = r.synced === undefined || r.synced.ok === true
         showNotice(
@@ -4430,6 +4449,21 @@ export function WorkspaceBody({ t, locale, navigate, chrome, sessionId, showHelp
             ? createElement('span', { style: { fontSize: 11, color: 'var(--tk-mut)' } },
                 `${t('recoveryCardUnknowns')}：${v3Recovery.unknowns.join('；')}`)
             : null,
+        )
+      : null,
+    // 0.3 爆款点：抢出成功后就地呈现可视化抢救报告（服务端 rescue 数据源 + 本模块全量转义）。
+    // 模块的 HTML 已全量转义（卡面文本是数据不是指令），dangerouslySetInnerHTML 安全；
+    // 关闭即清 state。无 rescue 数据时零渲染，不影响原有一行绿横幅。
+    rescueHtml !== null
+      ? createElement('div', { key: 'rescue-report', style: { position: 'relative' } },
+          createElement('button', {
+            type: 'button',
+            className: 'bt-btn bt-btn-xs',
+            style: { position: 'absolute', top: 4, right: 4 },
+            'aria-label': t('envCancel'),
+            onClick: () => setRescueHtml(null),
+          }, '×'),
+          createElement('div', { dangerouslySetInnerHTML: { __html: rescueHtml } }),
         )
       : null,
     // 新手三步引导条（仅浮层挂载；「知道了」后 localStorage 记住不再出现）

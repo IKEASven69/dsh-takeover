@@ -34,6 +34,7 @@
 
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { randomUUID } from 'node:crypto'
+import { hostname } from 'node:os'
 import { closeSync, existsSync, openSync, readFileSync, readSync } from 'node:fs'
 import type { Context } from '@deepseek-ai/cordis'
 // Type-only: pulls the Context.webServer merge（宿主由 web bundle 提供，不打进产物）。
@@ -54,6 +55,8 @@ import { aggregateLedger, type RelayLedger } from './relayledger.ts'
 import { assessForeignTakeover, type PreflightCard } from './preflight.ts'
 // 0.3 战略版：只读端点消费的纯函数模块（fail-open，不写盘）
 import { buildDecisionBasis } from './timing-economics.ts'
+// 0.3 爆款点：救生艇可视化抢救报告的真实数据源（水位快照 + 恢复指引，全 fail-open）
+import { captureRescueSnapshot, buildRecoveryPlan } from './lifeboat2.ts'
 import { renderDeviceInbox, type CrossDeviceCard } from './cross-device.ts'
 import { detectStalls } from './receipt-bus.ts'
 import { mergeTeamStates, needsHumanAttention, workerStateToCardDraft } from './team-bridge.ts'
@@ -1246,12 +1249,32 @@ export function registerTakeoverRoutes(
                   // 0.26 集成接线：state 展开 contextHealth（会话在手，预警态随动作响应即时回显）
                   let state: ReturnType<typeof buildState> | undefined
                   try { state = withContextHealth(await stateBody(), session, tokenMeterOf()) } catch { /* 降级：不带 state */ }
+                  // 0.3 爆款点：抢出成功附带一份「可视化抢救报告」数据源——水位用探针的
+                  // 真实 ratio（contextHealth report 给，不编 usage/window）；快照与恢复指引
+                  // 全 fail-open，失败只不带 rescue 字段，绝不拦已成功的抢出。
+                  // 注意：这里只给数据源与快照，不计算「抢出前后对比」（那是跨机恢复语义）。
+                  let rescue: { snapshot: unknown; plan: unknown; signal: string } | undefined
+                  try {
+                    const hp = probeContexthealth(session, tokenMeterOf())
+                    const cap = captureRescueSnapshot({
+                      ratio: hp.ratio,
+                      harness: 'dsh',
+                      machine: hostname(),
+                      sessionId,
+                      capturedAt: new Date().toISOString(),
+                    })
+                    if (cap.ok) {
+                      const plan = buildRecoveryPlan(cap.snapshot)
+                      rescue = { snapshot: cap.snapshot, plan: plan.ok ? plan.plan : undefined, signal: hp.level }
+                    }
+                  } catch { /* fail-open：报告数据源缺席不影响抢出成功 */ }
                   sendJson(response, 200, {
                     ok: true,
                     id: result.id,
                     detail: result.note,
                     ...(synced !== undefined ? { synced } : {}),
                     ...(state !== undefined ? { state } : {}),
+                    ...(rescue !== undefined ? { rescue } : {}),
                   })
                 } catch (e) {
                   sendJson(response, 500, { ok: false, error: e instanceof Error ? e.message : String(e) })
