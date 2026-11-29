@@ -319,3 +319,8 @@ export type { DirEntry, SessionSignature, DiskBill } from './disk-bill.ts'
 export {
   renderRescueReport, rescueReportMarkdown, parseRescueDiff, sanitizeRescueText, escHtml as escRescueHtml,
 } from './rescue-report.ts'
+// 额度接力写回层（W3 CLI 一行型，默认 dry；T8 只 spawn CLI prompt 不写会话存储）
+export {
+  SPAWN_CLI_WHITELIST, DEFAULT_WRITEBACK_TIMEOUT_MS, planWriteback, executeWriteback,
+} from './relay-writeback.ts'
+export type { SpawnCli, WritebackPlan, WritebackPlanOk, WritebackExecResult } from './relay-writeback.ts'

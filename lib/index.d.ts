@@ -4988,10 +4988,75 @@ export declare function renderRescueReport(snapshot: unknown, diff: unknown, opt
 /** 同内容 Markdown（可导出/可截图）；异常 → 诚实占位，绝不 throw。 */
 export declare function rescueReportMarkdown(snapshot: unknown, diff: unknown, opts?: unknown): string;
 //#endregion
+//#region src/relay-writeback.d.ts
+/** W3 允许自动 spawn 的 CLI 白名单（方案先只接这两家，其余保持 W2/W4） */
+export declare const SPAWN_CLI_WHITELIST: readonly ['claude', 'codex'];
+type SpawnCli = (typeof SPAWN_CLI_WHITELIST)[number];
+export declare const DEFAULT_WRITEBACK_TIMEOUT_MS = 20000;
+type WritebackPlanOk = {
+  ok: true;
+  tier: 'W1' | 'W2' | 'W3' | 'W4';
+  auto: boolean;
+  cli?: SpawnCli;
+  args?: string[];
+  text: string;
+  cwdHint?: string;
+  dryRun: true;
+  safety: {
+    noSessionWrite: true;
+    noShell: true;
+  };
+  note: string;
+};
+type WritebackPlan = WritebackPlanOk | {
+  ok: false;
+  error: string;
+};
+type WritebackExecResult = {
+  ok: true;
+  executed: false;
+  reason: 'dry' | 'not-confirmed' | 'not-allowed' | 'not-w3' | 'not-whitelisted';
+  plan: WritebackPlan;
+} | {
+  ok: true;
+  executed: true;
+  cli: SpawnCli;
+  exitCode: number;
+  text: string;
+} | {
+  ok: false;
+  error: string;
+  fallbackW2?: string;
+};
+/**
+ * 规划：把 relay 元数据变成一条写回计划。默认 dryRun=true，不执行任何进程。
+ * - W1（dsh）：auto=false，text 是取件指引，不 spawn；
+ * - W3（claude/codex 且 CLI 可用）：auto=true，cli+args 为 execFile 参数组；
+ * - W2 / W4 / 非白名单：auto=false，只给可复制文本（W2 降级），不 spawn。
+ */
+export declare function planWriteback(meta: unknown, lang?: 'zh' | 'en', opts?: unknown): WritebackPlan;
+/**
+ * 执行：仅在显式 confirmed + allowSpawn + W3 + 白名单 CLI 时 spawn（execFile，不走 shell）。
+ * 任何其它情况返回 executed:false 的 dry 结果，绝不偷偷起进程。
+ * 失败/超时降级为 W2 文案（fallbackW2），不影响卡已落盘的事实。
+ * 真正的 IO 由调用方注入 `spawn`，本模块不 import node:child_process（保持纯函数可测）。
+ */
+export declare function executeWriteback(plan: unknown, opts?: {
+  confirmed?: boolean;
+  allowSpawn?: boolean;
+  timeoutMs?: number;
+  spawn?: (cli: string, args: string[], opts: {
+    cwd?: string;
+    timeout: number;
+  }) => Promise<{
+    exitCode: number;
+  }>;
+}): Promise<WritebackExecResult>;
+//#endregion
 //#region src/index.d.ts
 export declare const name = "dsh-takeover";
 export declare const inject: string[];
 export declare function apply(ctx: Context): void;
 //#endregion
-export { type AbsorbArgs, type AbsorbDeps, type AbsorbEntry, type AbsorbResult, type AbsorbTargetDef, type AddressBucket, type AddressedRow, type AlmanacLifeboatTarget, type AlmanacRelayStats, type AlmanacStats, type AppendResult, type ApplyResult, type AutoUpgradeSnapshotOpts, type AutoUpgradeSnapshotValue, type BackupEntryBlob, type BackupManifestRead, type BackupResult, type BackupRow, type CardAxis, type CardPayload, type ChainStep, type ClaimReceipt, type ClaimRecord, type ClaimState, type ConfigCardPayload, type ConfigCardResult, type ConsumeDistillResult, type ContexthealthAction, type ContexthealthLevel, type ContexthealthProjection, type ContexthealthReport, type CrossDeviceCard, type DeviceInboxGroups, type DeviceInboxItem, type DeviceInboxView, type DeviceInput, type DeviceRecord, type DeviceRef, type DeviceState, type DirEntry, type DiskBill, type DistillProduceResult, type DoctorIssue, type DoctorKind, type DoctorReport, type DoctorSeverity, type DriftHint, type DriftReport, type DryRunResult, type DshNativeCardStub, type EnvBackupStateFile, type FlightStamp, type FlightVerdict, type FlightcheckCheck, type FlightcheckOptions, type FlightcheckResult, type FlightcheckSections, type ForeignCandidate, type ForeignEnv, type ForeignListResult, type ForeignListRow, type ForeignPreviewResult, type ForeignProvider, type ForeignReadArgs, type ForeignReadResult, type ForeignReaders, type ForeignResolve, type ForeignSkeleton, type ForeignSummary, type ForeignTurn, type HandoffAdapterResult, type HandoffAnchorV1, type HandoffCardV1, type HandoffDiffEntry, type HandoffDiffResult, type HandoffParseOk, type HandoffParseResult, type HandoffSectionsV1, type HandoffSerializeResult, type HandoffSignatureV1, type HandoffSourceV1, type HandoffValidationResult, type HandoffViolation, type HippoImportRunResult, type HippoLedgerEntry, type HippoRunner, type HippoSidecarInfo, type HistoryItem, type InboxHistoryResult, type InboxItem, type InboxListResult, type InboxLoadResult, type InboxSearchHit, type InboxSearchOptions, type InboxSearchResult, type InjectArgs, type InjectDeps, type InjectPlan, type InjectPlanItem, type InjectPlanResult, type InjectResult, type InjectTargetDef, type LedgerCounts, type LedgerWindow, type LiveSessionsLike, type MakeReceiptParams, type MakeReceiptResult, type ManifestFileRow, type MemoryEntry, type MemoryPushArgs, type MemoryPushResult, type MemorySnapshot, type MemorySourceDef, type MemorySourceRow, type MemoryStoreDef, type MemoryStoreEntry, type MergeResult, type OutboundTarget, type ParseResult, type PendingRow, type PreflightCard, type PreflightCheck, type PreflightCheckState, type PreflightInput, type PreflightKind, type PreflightVerdict, type PreflightWound, type ProbeResult, type ProduceSnapshotOptions, type ProviderRow, type PushArgs, type PushResult, type Receipt, type ReceiptCardResult, type ReceiptDeps, type ReceiptEvidence, type ReceiptExtras, type RecoveryCardInput, type RecoveryCardResult, type RecoveryCardTrigger, type RecoveryCardValue, type RelayChain, type RelayLedger, type RelayLedgerRecord, type RelayMeta, type RelayMetaInput, type RenderReceiptResult, type RepoBaseline, type RescueDiff, type RescueSnapshot, type RestoreDiffRow, type RestoreResult, type ResumeSkillSpec, type ScopeFile, type SessionControllerLike, type SessionFacts, type SessionSignature, type ShareCardInput, type ShareManifest, type SharePackage, type StallCard, type StallOptions, type StallResult, type StallWarning, type StoreEntriesRead, type SyncConfig, type SyncOutcome, type SyncStatus, type TakeoverMode, type TakeoverOutcome, type TakeoverState, type TakeoverSwitches, type TeamWorkerState, type TeamWorkerStatus, type TimingResult, type ToDshResult, type Trust, type UnjoinedRow, type V3AppendResult, type V3LoadDevicesResult, type V3LoadReceiptsResult, type V3LoadTeamResult, type VerifyFacts, type WritebackClass, type ZombieEntry, escHtml$1 as escRescueHtml };
+export { type AbsorbArgs, type AbsorbDeps, type AbsorbEntry, type AbsorbResult, type AbsorbTargetDef, type AddressBucket, type AddressedRow, type AlmanacLifeboatTarget, type AlmanacRelayStats, type AlmanacStats, type AppendResult, type ApplyResult, type AutoUpgradeSnapshotOpts, type AutoUpgradeSnapshotValue, type BackupEntryBlob, type BackupManifestRead, type BackupResult, type BackupRow, type CardAxis, type CardPayload, type ChainStep, type ClaimReceipt, type ClaimRecord, type ClaimState, type ConfigCardPayload, type ConfigCardResult, type ConsumeDistillResult, type ContexthealthAction, type ContexthealthLevel, type ContexthealthProjection, type ContexthealthReport, type CrossDeviceCard, type DeviceInboxGroups, type DeviceInboxItem, type DeviceInboxView, type DeviceInput, type DeviceRecord, type DeviceRef, type DeviceState, type DirEntry, type DiskBill, type DistillProduceResult, type DoctorIssue, type DoctorKind, type DoctorReport, type DoctorSeverity, type DriftHint, type DriftReport, type DryRunResult, type DshNativeCardStub, type EnvBackupStateFile, type FlightStamp, type FlightVerdict, type FlightcheckCheck, type FlightcheckOptions, type FlightcheckResult, type FlightcheckSections, type ForeignCandidate, type ForeignEnv, type ForeignListResult, type ForeignListRow, type ForeignPreviewResult, type ForeignProvider, type ForeignReadArgs, type ForeignReadResult, type ForeignReaders, type ForeignResolve, type ForeignSkeleton, type ForeignSummary, type ForeignTurn, type HandoffAdapterResult, type HandoffAnchorV1, type HandoffCardV1, type HandoffDiffEntry, type HandoffDiffResult, type HandoffParseOk, type HandoffParseResult, type HandoffSectionsV1, type HandoffSerializeResult, type HandoffSignatureV1, type HandoffSourceV1, type HandoffValidationResult, type HandoffViolation, type HippoImportRunResult, type HippoLedgerEntry, type HippoRunner, type HippoSidecarInfo, type HistoryItem, type InboxHistoryResult, type InboxItem, type InboxListResult, type InboxLoadResult, type InboxSearchHit, type InboxSearchOptions, type InboxSearchResult, type InjectArgs, type InjectDeps, type InjectPlan, type InjectPlanItem, type InjectPlanResult, type InjectResult, type InjectTargetDef, type LedgerCounts, type LedgerWindow, type LiveSessionsLike, type MakeReceiptParams, type MakeReceiptResult, type ManifestFileRow, type MemoryEntry, type MemoryPushArgs, type MemoryPushResult, type MemorySnapshot, type MemorySourceDef, type MemorySourceRow, type MemoryStoreDef, type MemoryStoreEntry, type MergeResult, type OutboundTarget, type ParseResult, type PendingRow, type PreflightCard, type PreflightCheck, type PreflightCheckState, type PreflightInput, type PreflightKind, type PreflightVerdict, type PreflightWound, type ProbeResult, type ProduceSnapshotOptions, type ProviderRow, type PushArgs, type PushResult, type Receipt, type ReceiptCardResult, type ReceiptDeps, type ReceiptEvidence, type ReceiptExtras, type RecoveryCardInput, type RecoveryCardResult, type RecoveryCardTrigger, type RecoveryCardValue, type RelayChain, type RelayLedger, type RelayLedgerRecord, type RelayMeta, type RelayMetaInput, type RenderReceiptResult, type RepoBaseline, type RescueDiff, type RescueSnapshot, type RestoreDiffRow, type RestoreResult, type ResumeSkillSpec, type ScopeFile, type SessionControllerLike, type SessionFacts, type SessionSignature, type ShareCardInput, type ShareManifest, type SharePackage, type SpawnCli, type StallCard, type StallOptions, type StallResult, type StallWarning, type StoreEntriesRead, type SyncConfig, type SyncOutcome, type SyncStatus, type TakeoverMode, type TakeoverOutcome, type TakeoverState, type TakeoverSwitches, type TeamWorkerState, type TeamWorkerStatus, type TimingResult, type ToDshResult, type Trust, type UnjoinedRow, type V3AppendResult, type V3LoadDevicesResult, type V3LoadReceiptsResult, type V3LoadTeamResult, type VerifyFacts, type WritebackClass, type WritebackExecResult, type WritebackPlan, type WritebackPlanOk, type ZombieEntry, escHtml$1 as escRescueHtml };
 //# sourceMappingURL=index.d.ts.map
