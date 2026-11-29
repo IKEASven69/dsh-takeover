@@ -86,7 +86,12 @@ test('一键取件 inbox：不需要 resolve，投递裸 /inbox（最小输入�
 test('降级三连：解析失败原样透传 / create 缺 sessionId / prompt 抛错——全是规范错误值', async () => {
   const failResolve = async () => ({ ok: false as const, error: '找不到会话：x' })
   const r1 = await admitTakeover(fakeController().controller, { mode: 'take', provider: 'zcode', reference: 'x' }, { resolve: failResolve })
-  assert.deepEqual(r1, { ok: false, error: '找不到会话：x' })
+  // 0.27 失败原因码：解析层失败值在本边界归类成稳定 code（error 原文原样透传）
+  assert.equal(r1.ok, false)
+  if (!r1.ok) {
+    assert.equal(r1.error, '找不到会话：x')
+    assert.equal(r1.code, 'SESSION_NOT_FOUND')
+  }
 
   const badCreate = fakeController({ create: async () => ({}) as { sessionId: string } })
   const r2 = await admitTakeover(badCreate.controller, { mode: 'inbox' })

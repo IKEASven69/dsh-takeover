@@ -806,10 +806,10 @@ test('记忆卡折叠栏：图标与 hint 各渲染一次（真机实测曾双�
 test('两处帮助入口：帮助卡可被滚进视口（设置卡 [?]；浮层改为导航轨「上手指南」视图）', () => {
   const client = readRepoFile('src/client.ts')
   assert.ok(client.includes("'data-help-card': '1'"), 'HelpCard 根元素缺 data-help-card 挂点')
-  // 0.4.5 重排后只剩设置卡 [?] 一处 scrollIntoView——浮层上手指南是独立视图，
-  // 切视图即整页滚回顶部，无需再滚（旧浮层 [?] 按钮已随标题栏移除）
-  assert.equal((client.match(/scrollIntoView\(\{ block: 'start' \}\)/g) ?? []).length, 1,
-    '设置卡 [?] 打开时要 scrollIntoView')
+  // 0.4.5 重排后设置卡 [?] 一处；0.27 功能9 命令面板「打开设置」内嵌态再入一处=2——
+  // 浮层上手指南是独立视图，切视图即整页滚回顶部，无需再滚（旧浮层 [?] 按钮已随标题栏移除）
+  assert.equal((client.match(/scrollIntoView\(\{ block: 'start' \}\)/g) ?? []).length, 2,
+    '设置卡 [?] 与命令面板「打开设置」各要一处 scrollIntoView')
 })
 
 // ---------------------------------------------------------------------------
@@ -891,11 +891,11 @@ test('DESIGN.md 裁决：pill 与中文 tag 11px（§3 下限优先）；开关�
   assert.ok(client.includes('.tk-badge-hot { background: var(--tk-grad); color: var(--tk-on-accent); }'), '热徽标未走 on-accent token')
 })
 
-test('DESIGN.md §5 契约：过滤输入 `/`/Cmd+K 聚焦、浮层真模态（焦点圈闭+Escape+归还）、导航轨 ↑/↓/Home/End、视图头 id 防撞', () => {
+test('DESIGN.md §5 契约：过滤输入 `/` 聚焦、Cmd+K 命令面板（0.27 功能9）、浮层真模态（焦点圈闭+Escape+归还）、导航轨 ↑/↓/Home/End、视图头 id 防撞', () => {
   const client = readRepoFile('src/client.ts')
-  // F1：`/` 与 Cmd/Ctrl+K 聚焦过滤框；输入态放行
+  // F1：`/` 聚焦过滤框；Cmd/Ctrl+K 截断并开命令面板（0.27 功能9，焦点行为见 command-palette.spec）
   assert.ok(client.includes('const onRootKeyDown'), '缺根级键盘流处理')
-  assert.ok(client.includes('if (cmdK) { e.preventDefault(); e.stopPropagation(); focusFilter(); return }'), 'Ctrl/⌘+K 未截断')
+  assert.ok(client.includes('if (cmdK) { e.preventDefault(); e.stopPropagation(); openPalette(); return }'), 'Ctrl/⌘+K 未截断（应开命令面板）')
   assert.ok(client.includes('if (tag === \'INPUT\' || tag === \'TEXTAREA\' || tag === \'SELECT\' || el?.isContentEditable === true) return'),
     '`/` 未对输入态放行')
   assert.ok(client.includes('title: `${t(\'filterAria\')} · ${t(\'filterShortcut\')}`'), '过滤框 title 未带快捷键提示（可发现性）')

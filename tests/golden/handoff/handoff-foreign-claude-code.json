@@ -1,0 +1,13 @@
+{
+  "id": "demo-card-cc-004",
+  "session_id": "demo-session-cc-4",
+  "machine": "demo-machine-04",
+  "created_at": "2026-01-03T10:00:00.000Z",
+  "goal": "示例 Claude Code 交接：修好 demo 搜索。",
+  "files_modified": "src/demo/search.ts",
+  "outcome": "demo 复现并定位。",
+  "next_steps": "补 demo 用例。",
+  "blocked": "等待示例评审。",
+  "risks": "示例风险：样例数据偏差。",
+  "custom_field": "示例：协议未映射字段应被丢弃"
+}

@@ -12,10 +12,12 @@
  * - **fail-open**：任何失败返回 { ok:false, error }，绝不 throw、绝不拦调用方主流程；
  * - **坏行跳过计数**：load 侧逐行解析，坏行 skip++ 不破坏整张台账。
  *
- * 三类台账：
+ * 四类台账：
  * - receipts.jsonl：审计回执（receipt-bus 的 Receipt，经 appendLedgerLine / parseLedger）
  * - team.jsonl：团队 worker 状态（team-bridge 的 TeamWorkerState）
  * - devices.jsonl：设备状态（cross-device 的 CrossDeviceCard / ClaimReceipt，带 kind 判别）
+ * - ackflow.jsonl：签收生命周期事件（ackflow 的 AckEvent；转移闸/自验闸/幂等折叠
+ *   全在 ackflow 纯函数，本模块只做行级形态闸 + IO，回放去重由 foldAckEvents 负责）
  *
  * @module dsh-takeover/v3-store
  */
@@ -26,13 +28,15 @@ import { resolveHome } from '@agent-handoff/core'
 import { appendLedgerLine, parseLedger, type Receipt } from './receipt-bus.ts'
 import { TEAM_WORKER_STATUSES, type TeamWorkerState, type TeamWorkerStatus } from './team-bridge.ts'
 import { DEVICE_STATES, type CrossDeviceCard, type ClaimReceipt, type DeviceState } from './cross-device.ts'
+import { normalizeAckEvent, type AckEvent } from './ackflow.ts'
 
 // --------------------------------------------------------------------------- 常量与路径
 
-/** 三类台账文件名（单一出处） */
+/** 四类台账文件名（单一出处） */
 export const V3_RECEIPTS_FILE = 'receipts.jsonl'
 export const V3_TEAM_FILE = 'team.jsonl'
 export const V3_DEVICES_FILE = 'devices.jsonl'
+export const V3_ACKFLOW_FILE = 'ackflow.jsonl'
 
 /** 单文件尺寸闸（8MB）：读侧有界，避免台账被撑爆后拖垮宿主（parseLedger 单行也有 8KB 闸） */
 export const V3_FILE_MAX_BYTES = 8 * 1024 * 1024
@@ -53,6 +57,7 @@ export function v3Dir(dir?: string): string {
 export function receiptsPath(dir?: string): string { return join(v3Dir(dir), V3_RECEIPTS_FILE) }
 export function teamPath(dir?: string): string { return join(v3Dir(dir), V3_TEAM_FILE) }
 export function devicesPath(dir?: string): string { return join(v3Dir(dir), V3_DEVICES_FILE) }
+export function ackPath(dir?: string): string { return join(v3Dir(dir), V3_ACKFLOW_FILE) }
 
 // --------------------------------------------------------------------------- 返回值契约
 
@@ -70,6 +75,10 @@ export type V3LoadTeamResult =
 
 export type V3LoadDevicesResult =
   | { ok: true; cards: CrossDeviceCard[]; claims: ClaimReceipt[]; skipped: number; path: string }
+  | { ok: false; error: string }
+
+export type V3LoadAckEventsResult =
+  | { ok: true; events: AckEvent[]; skipped: number; path: string }
   | { ok: false; error: string }
 
 // --------------------------------------------------------------------------- 内部工具（全部不抛到外部）
@@ -309,5 +318,58 @@ export function loadDeviceStates(dir?: string): V3LoadDevicesResult {
     return { ok: true, cards, claims, skipped, path }
   } catch (e) {
     return fail('设备状态读取失败', e)
+  }
+}
+
+// --------------------------------------------------------------------------- ④ ackflow.jsonl
+
+/** 签收台账行形态闸：结构走 ackflow.normalizeAckEvent（action 闭集 / cardId、actor
+ * 白名单消毒 / refs 净化封顶）；落账侧额外要求 at 为合法非负时刻、submit 必须自带
+ * 至少一条 refs（PLAN-0.3：refs 必填）——不做半吊子落账。转移合法性（非法转移 /
+ * 自验 / 幂等）不在此层判定——ackflow 纯函数的职责，回放侧 foldAckEvents 兜底。 */
+function normalizeAckRecord(raw: unknown): AckEvent | null {
+  if (!isObj(raw)) return null
+  const at = raw['at']
+  if (typeof at !== 'number' || !Number.isFinite(at) || at < 0) return null
+  const ev = normalizeAckEvent(raw)
+  if (ev === null) return null
+  if (ev.action === 'submit' && (ev.refs === undefined || ev.refs.length === 0)) return null
+  return ev
+}
+
+/** 追加一条签收生命周期事件（ackflow 的 AckEvent；只过行级形态闸，不判转移） */
+export function appendAckEvent(event: unknown, dir?: string): V3AppendResult {
+  try {
+    const clean = normalizeAckRecord(event)
+    if (clean === null) {
+      return {
+        ok: false,
+        error: '签收事件追加失败：形态非法（action 须在闭集 ack|submit|verify|reject|close；cardId/actor 消毒后非空；at 为合法非负时刻；submit 须带至少一条 refs）',
+      }
+    }
+    return appendJsonlLine(ackPath(dir), `${JSON.stringify(clean)}\n`)
+  } catch (e) {
+    return fail('签收事件追加失败', e)
+  }
+}
+
+/** 读取签收台账原始事件流（坏行跳过计数；每卡状态折叠与跨读取器幂等去重交给 foldAckEvents） */
+export function loadAckEvents(dir?: string): V3LoadAckEventsResult {
+  try {
+    const path = ackPath(dir)
+    const lines = readJsonlLines(path)
+    if (!lines.ok) return lines
+    const events: AckEvent[] = []
+    let skipped = 0
+    for (const line of lines.lines) {
+      let raw: unknown
+      try { raw = JSON.parse(line) } catch { skipped++; continue }
+      const clean = normalizeAckRecord(raw)
+      if (clean === null) { skipped++; continue }
+      events.push(clean)
+    }
+    return { ok: true, events, skipped, path }
+  } catch (e) {
+    return fail('签收状态读取失败', e)
   }
 }

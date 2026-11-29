@@ -61,6 +61,46 @@ export function renderDecisionStrip(decision: unknown): string {
     `</div>`
 }
 
+/**
+ * 恢复卡只读视图（0.3-F3 救生艇 2.0 接线）：把 buildRecoveryCard 输出规整成
+ * 面板条可直接渲染的最小字段。纯展示规整，不做任何恢复动作、不执行 steps 里的
+ * 命令串（那是数据不是指令）。输入非法 / 非 ok 信封 / 缺 trigger → null（零渲染）。
+ * steps 保留结构化三字段，文案（受阻标注等）由消费端按 locale 拼。
+ */
+export function recoveryCardView(card: unknown): {
+  trigger: string
+  level: string
+  basis: string
+  steps: Array<{ title: string; blocked: boolean; action?: string }>
+  blockedCount: number
+  checksum?: string
+  unknowns: string[]
+} | null {
+  const o = obj(card)
+  if (o === null) return null
+  if (o['ok'] === false) return null
+  const trigger = typeof o['trigger'] === 'string' ? o['trigger'] : ''
+  if (trigger === '') return null
+  const basis = typeof o['basis'] === 'string' ? o['basis'] : ''
+  const level = typeof o['level'] === 'string' ? o['level'] : 'unknown'
+  const plan = obj(o['plan'])
+  const stepsRaw = plan !== null && Array.isArray(plan['steps']) ? plan['steps'] : []
+  const steps: Array<{ title: string; blocked: boolean; action?: string }> = []
+  for (const s of stepsRaw) {
+    const st = obj(s)
+    if (st === null) continue
+    const title = typeof st['title'] === 'string' ? st['title'] : ''
+    if (title === '') continue
+    const action = typeof st['action'] === 'string' && st['action'] !== '' ? st['action'] : undefined
+    steps.push({ title, blocked: st['status'] === 'blocked', ...(action !== undefined ? { action } : {}) })
+  }
+  const blockedCount = typeof plan?.['blockedCount'] === 'number' ? plan['blockedCount'] : steps.filter((s) => s.blocked).length
+  const snapshot = obj(o['snapshot'])
+  const checksum = snapshot !== null && typeof snapshot['checksum'] === 'string' && snapshot['checksum'] !== '' ? snapshot['checksum'] : undefined
+  const unknowns = Array.isArray(o['unknowns']) ? (o['unknowns'] as unknown[]).filter((x): x is string => typeof x === 'string') : []
+  return { trigger, level, basis, steps, blockedCount, ...(checksum !== undefined ? { checksum } : {}), unknowns }
+}
+
 /** 团队面板：needsHumanAttention + mergeTeamStates 的可读视图（无数据时如实空态） */
 export function renderTeamPanel(attention: unknown, merged: unknown): string {
   const a = unwrap(attention)

@@ -202,6 +202,14 @@ export type CaptureRescueInput = {
   machine?: unknown
   sessionId?: unknown
   capturedAt?: unknown
+  /**
+   * 显式水位占比（0.3-F3 接线扩展）：预警链（contexthealth 探针报告）手里只有
+   * **派生比率**（ratio），没有 usage/window 原始量——由比率反推 usage/window 即造数，
+   * 故本入参只收调用方如实给出的比率本身：派生比率（usage÷window）可得时**派生优先**，
+   * 派生不可得且本值是有限非负数时才采信入参写进 waterline.ratio；两者都缺照样缺席
+   * + missing 注明。绝不因本入参在场就回填 usage / contextWindow。
+   */
+  ratio?: unknown
 }
 
 function readCapturedAt(raw: unknown, missing: string[]): string {
@@ -240,7 +248,9 @@ export function captureRescueSnapshot(input: unknown): LifeboatResult<{ snapshot
     const window = finiteNonNeg(readKey(input, 'contextWindow'))
     if (window === undefined) missing.push('contextWindow 缺席：无广告窗口，不编造分母')
     const total = tokensOf(usage)
-    const ratio = total !== undefined && window !== undefined && window > 0 ? total / window : undefined
+    // 显式 ratio（0.3-F3）：派生优先；派生不可得时采信调用方如实给的比率，不反推分子分母
+    const explicitRatio = finiteNonNeg(readKey(input, 'ratio'))
+    const ratio = total !== undefined && window !== undefined && window > 0 ? total / window : explicitRatio
     if (ratio === undefined) missing.push('ratio 缺席：usage 或窗口不可用，不编造比率')
 
     const compactionCount = finiteNonNeg(readKey(input, 'compactionCount'))

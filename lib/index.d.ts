@@ -235,7 +235,373 @@ export declare const CRITICAL_RATIO = 0.85;
  */
 export declare function probeContexthealth(session: unknown, tokenMeter?: unknown): ContexthealthReport;
 //#endregion
+//#region src/cross-device.d.ts
+/**
+ * 跨设备签收面（0.3 战略 §2.2）：把「单机同步盘」升级为「多设备接管平面」的
+ * 只读状态视图——手机 / 平板 / 另一台机看到同一张交接卡，只读签收、点「我来接」
+ * 后回灌。本模块**只做状态视图与幂等入口**，明确不做远程控制内核 / 设备授权 /
+ * 推送网关（dsh-mobile 红海 + 新安全边界），不新增工具名、不新增网络监听。
+ *
+ * 纪律（与仓库既有模块一致）：
+ * - **纯函数**：不读盘、不取当前时刻、不掷随机。需要「现在」的调用方显式传
+ *   nowMs；缺省时沿用 card.updatedAt，保证同输入同输出；
+ * - **fail-open**：任何非法输入返回 { ok:false, error }，绝不 throw；
+ * - **闭集**：状态六态、事件六态，闭集外一律拒绝（archived 是终态，不可回 taken）；
+ * - **自包含**：只定义本模块的结构类型，不 import @agent-handoff/core 或任何依赖；
+ * - **字符串消毒**：id 走安全白名单（去路径分隔符/控制字符后校验），title/source/
+ *   label 走单行净化（ANSI/控制字符剥离 + 换行压空格 + 截断）。
+ *
+ * 返回值统一 { ok:true, ... } | { ok:false, error }；isStale 也遵循此规范，
+ * 布尔结论在 ok 分支的 `stale` 字段里（不直接返回 boolean，避免误用真值）。
+ *
+ * @module dsh-takeover/cross-device
+ */
+/** 跨设备状态六态闭集（与 PLAN-0.3.md §2.2 六态逐字对齐） */
+export declare const DEVICE_STATES: readonly ['delivered', 'acknowledged', 'taken', 'replied', 'archived', 'stale'];
+/** 驱动状态机的事件闭集（闭集外的事件一律 fail-open 拒绝） */
+export declare const DEVICE_EVENTS: readonly ['deliver', 'acknowledge', 'take', 'reply', 'archive', 'expire'];
+type DeviceState = (typeof DEVICE_STATES)[number];
+type DeviceEvent = (typeof DEVICE_EVENTS)[number];
+type DeviceKind = 'phone' | 'tablet' | 'desktop' | 'other';
+/** 设备引用：id 必填（消毒后非空），kind/label 可选。也允许直接传字符串 id */
+interface DeviceRef {
+  id: string;
+  kind?: DeviceKind;
+  label?: string;
+}
+type DeviceInput = DeviceRef | string;
+/**
+ * 卡片自包含结构（只取签收面需要的事实：身份 / 标题 / 来源 / 更新时间 / 状态 / 归属）。
+ * 输入允许是任意形态，内部防御式归一；缺字段给空串 / 0，不推断、不编造。
+ */
+interface CrossDeviceCard {
+  id: string;
+  title: string;
+  source: string;
+  state: DeviceState;
+  /** 最后活动时间（epoch ms）；stale 判定与确定性排序都以此为准 */
+  updatedAt: number;
+  /** 接管方设备 id（state=taken/replied 时标识归属） */
+  takenBy?: string;
+  /** 签收方设备 id */
+  acknowledgedBy?: string;
+}
+/** 一次接管的不可变事实（幂等键 = cardId；deviceId 决定归属） */
+interface ClaimReceipt {
+  cardId: string;
+  deviceId: string;
+  at: number;
+}
+/** 签收面单卡条目（只读：id / title / source / 更新时间 / 状态，五字段不多不少） */
+interface DeviceInboxItem {
+  id: string;
+  title: string;
+  source: string;
+  updatedAt: number;
+  state: DeviceState;
+}
+/** 签收面四分组 */
+interface DeviceInboxGroups {
+  /** 需要我接的：delivered / acknowledged（无人接管），或 taken/replied 但归属未知 */
+  needsMe: DeviceInboxItem[];
+  /** 我已接的：taken / replied 且 takenBy === 本设备 */
+  mine: DeviceInboxItem[];
+  /** 已归档 */
+  archived: DeviceInboxItem[];
+  /** 已失效 */
+  stale: DeviceInboxItem[];
+}
+/** 签收面视图（四分组 + 诚实计数：坏卡跳过数、他设备持有的卡数） */
+interface DeviceInboxView {
+  device: DeviceRef;
+  groups: DeviceInboxGroups;
+  /** 通过消毒与形态校验的有效卡数 */
+  total: number;
+  /** 形态非法被跳过的卡数（坏卡不破坏整屏） */
+  skipped: number;
+  /** taken/replied 且明确归属他设备的卡数：不属于「我」的任何分组，单独计数不隐藏 */
+  otherDevices: number;
+}
+type TransitionResult = {
+  ok: true;
+  card: CrossDeviceCard;
+  from: DeviceState;
+  to: DeviceState;
+  event: DeviceEvent;
+} | {
+  ok: false;
+  error: string;
+};
+type InboxResult = ({
+  ok: true;
+} & DeviceInboxView) | {
+  ok: false;
+  error: string;
+};
+type ClaimResult = {
+  ok: true;
+  card: CrossDeviceCard;
+  receipt: ClaimReceipt;
+  idempotent: boolean;
+  created: boolean;
+} | {
+  ok: false;
+  error: string;
+};
+type StaleResult = {
+  ok: true;
+  stale: boolean;
+  state: DeviceState;
+  ageMs: number;
+  ttlMs: number;
+} | {
+  ok: false;
+  error: string;
+};
+/**
+ * 状态机迁移：按 DEVICE_TRANSITIONS 校验合法性，非法迁移 fail-open 返回 { ok:false, error }。
+ * `take` 事件写入 takenBy=本设备，`acknowledge` 写入 acknowledgedBy=本设备；
+ * 其余字段原样保留，updatedAt 取可选 nowMs（缺省沿用卡片原值，保持纯函数确定性）。
+ */
+export declare function transitionState(card: unknown, event: unknown, device: DeviceInput, nowMs?: number): TransitionResult;
+/**
+ * 渲染只读签收面，四分组：需要我接的 / 我已接的 / 已归档 / 已失效。
+ * - delivered/acknowledged（无人接管）→ needsMe；taken/replied 归属未知 → needsMe；
+ * - taken/replied 且 takenBy===本设备 → mine；明确归属他设备 → 不进四组，计入 otherDevices；
+ * - archived → archived；stale → stale。
+ * 坏卡跳过不破坏整屏（skipped 计数）；排序确定性：updatedAt 降序、id 升序。
+ */
+export declare function renderDeviceInbox(cards: unknown, device: DeviceInput): InboxResult;
+/**
+ * 幂等接管（防两设备同时接同一棒）。判定顺序：
+ * 1) receipts 中已有他设备回执 → 拒绝（冲突）；
+ * 2) receipts 中已有本设备回执 → 成功且 idempotent=true / created=false（返回原回执）；
+ * 3) 卡片已 taken 但归属他设备（或未知）且无回执 → 拒绝；
+ * 4) 卡片已 taken 且归属本设备（回执未同步）→ 成功且 idempotent=true（at 沿用 updatedAt）；
+ * 5) 其余交给状态机：delivered/acknowledged → taken，生成新回执（created=true）。
+ * receipts 非数组（且非 null/undefined）→ fail-open 拒绝。
+ */
+export declare function claimCard(card: unknown, device: DeviceInput, receipts: unknown, nowMs?: number): ClaimResult;
+/**
+ * 陈旧判定：ageMs = nowMs - card.updatedAt（负值按 0 处理，未来时间戳不误判）。
+ * - state=stale → 恒 true；
+ * - state=archived → 恒 false（已归档是终态，不复活成 stale）；
+ * - 其余 → ageMs >= ttlMs 即陈旧（边界含等号）。
+ * nowMs/ttlMs 非法与坏卡一律 fail-open 返回 { ok:false, error }。
+ */
+export declare function isStale(card: unknown, nowMs: number, ttlMs: number): StaleResult;
+//#endregion
+//#region src/receipt-bus.d.ts
+/**
+ * 交接回执总线（0.3 旗舰5）：可审计 / 可导出的**交付证据层**。
+ *
+ * 与 src/receipt.ts（0.26「延续回执卡」）的边界：那是取件端点挂接力链的一张卡
+ * （extras.receipt.for/picked_at/...，随卡消费即弃）；这里是更高一层的审计台账——
+ * 每次交接产出一条结构化 Receipt，四种格式导出（json / markdown / otlp / mcp-event），
+ * 跨交接聚合出卡死告警，可幂等合并、可 JSONL 落账。两者不互相调用、不重复语义。
+ *
+ * 补的空白：#9922 / #6444 的「交付不可见」——结果是否回到请求者、是否重复投递、
+ * goal 是否卡死。本模块只做**数据与证据**，不做 transport、不做编排、不新增工具名。
+ *
+ * 纪律：
+ * - **fail-open**：任何失败返回 `{ ok:false, error }`，绝不 throw、绝不拦主流程；
+ * - 纯函数：时间 / id / 时钟 / 阈值全部可注入，零新 npm 依赖，零 IO（读写由接线方做）；
+ * - 输入结构性类型自包含：不 import 仓内其它模块，避免拖进出卡管线；
+ * - 字符串消毒：控制字符 / ANSI / 换行注入剥离 + 截断 + 路径穿越段剔除（resultRef /
+ *   cardId / dropped 可能带路径语义）；导出侧再按格式做 markdown 转义；
+ * - 闭集：action = take|reply|archive，format = json|markdown|otlp|mcp-event。
+ *
+ * 集成面接线立约（本模块不改 tools.ts / client.ts / server.ts / index.ts）：
+ * ```
+ * const made = makeReceipt({ cardId, who, machine, reader, action, delivered, confirmed },
+ *                          { clock: () => new Date(), idgen: randomUUID })
+ * if (made.ok) {
+ *   const out = renderReceipt(made.receipt, 'otlp')            // 推 OTel
+ *   const line = appendLedgerLine(made.receipt)                // 接线方 writeFileSync(line.line)
+ * }
+ * const alerts = detectStalls(cards, parseLedger(text).receipts ?? [])
+ * ```
+ *
+ * @module dsh-takeover/receipt-bus
+ */
+/** 交接动作闭集 */
+export declare const RECEIPT_ACTIONS: readonly ['take', 'reply', 'archive'];
+type ReceiptAction = (typeof RECEIPT_ACTIONS)[number];
+/** 导出格式闭集 */
+export declare const RECEIPT_FORMATS: readonly ['json', 'markdown', 'otlp', 'mcp-event'];
+type ReceiptFormat = (typeof RECEIPT_FORMATS)[number];
+/** 告警类型闭集（三类卡死场景，见 detectStalls） */
+export declare const STALL_CODES: readonly ['goal_stalled', 'duplicate_delivery', 'confirm_timeout'];
+type StallCode = (typeof STALL_CODES)[number];
+/**
+ * 一条交接回执。字段立约：
+ * - `id` 回执自身 id（可注入 idgen）；`cardId` 被交接的卡；
+ * - `who` 谁交的 / `when` 何时（ISO8601）/ `machine` 哪台机 / `reader` 哪个读取器；
+ * - `action` 交接动作；`delivered` 是否已投递；`confirmed` 对方是否确认；
+ * - `resultRef?` 结果回传引用（可为空）；`dropped[]` 丢了什么（逐条净化去重）。
+ */
+interface Receipt {
+  id: string;
+  cardId: string;
+  who: string;
+  when: string;
+  machine: string;
+  reader: string;
+  action: ReceiptAction;
+  delivered: boolean;
+  confirmed: boolean;
+  resultRef?: string;
+  dropped: string[];
+}
+/** 可注入依赖：时钟与时间 id 生成器（测试确定性，默认取真实时间 / randomUUID） */
+interface ReceiptDeps {
+  clock?: () => Date;
+  idgen?: () => string;
+}
+/** makeReceipt 入参（结构性自包含；cardId 必填，其余缺省走合理默认） */
+interface MakeReceiptParams {
+  cardId: string;
+  who?: string;
+  when?: Date | string | number;
+  machine?: string;
+  reader?: string;
+  action?: ReceiptAction | string;
+  delivered?: boolean;
+  confirmed?: boolean;
+  resultRef?: string;
+  dropped?: string[];
+}
+/** detectStalls 的卡面结构（宽松结构：roundsStarted 可在卡顶或 goal 对象内） */
+interface StallCard {
+  id: string;
+  goal?: unknown;
+  roundsStarted?: number;
+  createdAt?: Date | string | number;
+  deadlineAt?: Date | string | number;
+}
+/** detectStalls 可选配置（时钟 / 超期阈值 / confirm 超时阈值均可注入） */
+interface StallOptions {
+  now?: () => Date;
+  staleMs?: number;
+  confirmTimeoutMs?: number;
+}
+/** 卡死告警：code 闭集 + 涉及卡 + 人读细节 + 证据回执 id（+ 重复次数） */
+interface StallWarning {
+  code: StallCode;
+  cardId: string;
+  detail: string;
+  receiptIds: string[];
+  count?: number;
+}
+type MakeReceiptResult = {
+  ok: true;
+  receipt: Receipt;
+} | {
+  ok: false;
+  error: string;
+};
+type RenderReceiptResult = {
+  ok: true;
+  format: ReceiptFormat;
+  text: string;
+} | {
+  ok: false;
+  error: string;
+};
+type StallResult = {
+  ok: true;
+  warnings: StallWarning[];
+} | {
+  ok: false;
+  error: string;
+};
+type MergeResult = {
+  ok: true;
+  receipts: Receipt[];
+} | {
+  ok: false;
+  error: string;
+};
+type AppendResult = {
+  ok: true;
+  line: string;
+} | {
+  ok: false;
+  error: string;
+};
+type ParseResult = {
+  ok: true;
+  receipts: Receipt[];
+  skipped: number;
+} | {
+  ok: false;
+  error: string;
+};
+/** 生成一条规范回执；时钟/id 可注入 → 同参同依赖逐字可复现 */
+export declare function makeReceipt(params: MakeReceiptParams, deps?: ReceiptDeps): MakeReceiptResult;
+/** 导出成 json / markdown / otlp / mcp-event 四格式之一（文本末尾带换行） */
+export declare function renderReceipt(receipt: unknown, format: ReceiptFormat | string): RenderReceiptResult;
+/**
+ * 卡死检测：三类告警——
+ * 1. `goal_stalled`：卡有 goal 且 roundsStarted=0，超过阈值（deadlineAt 或 createdAt+staleMs）；
+ * 2. `duplicate_delivery`：同一 cardId 出现多次 delivered=true（#6444 重复投递）；
+ * 3. `confirm_timeout`：delivered=true 且 confirmed=false，距 when 超过阈值。
+ * 坏卡/坏时间如实跳过（不编造告警）；告警按 cardId + code 排序，结果可复现。
+ */
+export declare function detectStalls(cards: unknown, receipts: unknown, options?: StallOptions): StallResult;
+/** 幂等合并：按 id 去重；同 id 冲突保留 when 最新的一条（when 相同则后输入者胜） */
+export declare function mergeReceipts(a: unknown, b: unknown): MergeResult;
+/**
+ * 生成待追加的 JSONL 单行（末尾带 \n；读写由接线方负责，本函数不碰 IO）。
+ * 入参可为回执对象或单行 JSON 字符串；拒收换行注入 / 超长行 / 坏 JSON。
+ */
+export declare function appendLedgerLine(line: unknown): AppendResult;
+/** 解析 JSONL 台账（字符串或多行数组）；坏行跳过并计数，空行忽略，绝不 throw */
+export declare function parseLedger(lines: unknown): ParseResult;
+//#endregion
+//#region src/reply.d.ts
+/**
+ * 会话控制器最小面（对齐 dsh-api-session-controller 0.2.0-rc.2 的 Remote 形状；
+ * docs/迭代计划-0.5.0.md §1.2 可行性结论：网页输入框发消息走的就是 prompt RPC
+ * 这条通道，设置卡同源同 token 可直达）。server.ts re-export 本定义兼容旧导入。
+ */
+interface SessionControllerLike {
+  create(request?: {
+    cwd?: string;
+    workspaceId?: string;
+  }): Promise<{
+    sessionId: string;
+  }>;
+  rename(request: {
+    sessionId: string;
+    title: string;
+  }): Promise<unknown>;
+  prompt(request: {
+    requestId: string;
+    sessionId: string;
+    mode: 'queue' | 'steer';
+    content: Array<{
+      type: 'text';
+      text: string;
+    }>;
+    clientTimeZone?: string;
+  }, signal?: AbortSignal): Promise<{
+    accepted: true;
+  }>;
+}
+/**
+ * 防御式取宿主会话控制器：服务挂在根 ctx（本插件 ctx 未 inject 该服务名，
+ * 直接取会 throw「cannot get property without inject」——root 层即可达）。
+ * 缺席/形态不符回 undefined（规范降级），绝不抛出。
+ */
+export declare function sessionControllerOf(ctx: unknown): SessionControllerLike | undefined;
+//#endregion
 //#region src/tools.d.ts
+/** 失败原因码闭集：新增失败路径必须落到既有码或在本表扩码，禁止裸字符串散落。
+ * 带注释的三档：失败码（ok:false 必带）/ 降级码（ok:true 但物质层/核验有实际损失，
+ * 随 results.warnings 带出）。 */
+declare const FAIL_CODES: readonly ['UNKNOWN', 'SECRET_GATE', 'NO_COMPACTABLE_RANGE', 'PATCH_TOO_LARGE', 'SIGNATURE_MISMATCH', 'GIT_DRIFT', 'GIT_CONFLICT', 'GIT_TIMEOUT', 'GIT_ERROR', 'SYNC_NOT_CONFIGURED', 'REMOTE_URL_INVALID', 'REMOTE_CREDENTIALS_REJECTED', 'PASSPHRASE_INVALID', 'BACKUP_NOT_FOUND', 'CONFIRM_REQUIRED', 'ID_MISSING', 'ID_INVALID', 'CARD_NOT_FOUND', 'CARD_TOO_LARGE', 'PICKUP_CONFLICT', 'CARD_UNREADABLE', 'NAME_CONFLICT', 'ACTION_UNKNOWN', 'CONTEXT_RANGE_INVALID', 'CONTEXT_OUT_OF_RANGE', 'CONTEXT_POINTER_STALE', 'SESSION_UNAVAILABLE', 'SESSION_NOT_FOUND', 'REPLY_STOPPED', 'REPLY_STATUS_UNREADABLE', 'CONTROLLER_UNAVAILABLE', 'PROVIDER_DISABLED', 'PROVIDER_UNSUPPORTED', 'PROVIDER_UNKNOWN', 'TOKEN_METER_UNAVAILABLE'];
+type FailCode = (typeof FAIL_CODES)[number];
 /** 覆盖率统计：done 段的完成/交付陈述总数与其中带四态标注的条数 */
 interface CoverageStats {
   statements: number;
@@ -329,6 +695,15 @@ interface PushArgs {
   allowSecrets?: boolean;
   /** 交接预览-确认（0.27 功能1）：true 只返回六段草稿不落盘；用户编辑后去掉此标志重传即寄存 */
   preview?: boolean;
+  /** dry 预演（0.27 功能7）：与真实寄存同管线同闸，但零落盘——返回「本来会写什么」
+   * 逐文件三态预告 + 首次使用引导。真实寄存去掉此标志即可 */
+  dry?: boolean;
+  /** 撤销（0.3-P0b）：传要回滚的卡 id——回滚该次寄存写入 pending/ 的全部随卡文件
+   * （<id>.md / .patch* / .envelope.json / .hippo.jsonl）并落 undo 台账行。
+   * 两步强制：不带 undoConfirm 先回「将删清单 + 确认文案」（零删除）；已取件归档的卡拒绝回滚 */
+  undo?: string;
+  /** undo 必须显式 true：确认删除该卡在 pending/ 的全部随卡文件（删除性动作两步确认） */
+  undoConfirm?: boolean;
 }
 type PushResult = {
   ok: true;
@@ -345,12 +720,18 @@ type PushResult = {
   skeleton?: boolean;
   /** 密钥闸旁路留痕：命中规则名列表 */
   secretsBypass?: string[];
+  /** 降级原因码（0.27 功能5）：物质层/核验有实际损失但不拦寄存时如实带出
+   *（PATCH_TOO_LARGE / TOKEN_METER_UNAVAILABLE）；顺利缺省 */
+  warnings?: FailCode[];
+  /** 首次使用引导（0.27 功能7）：本机收件箱（pending+archived）为空时随结果返回 */
+  guide?: string;
   /** 上下文预警旁证（0.26 集成接线）：pushHandoff 内跟 probeSessionEvents 后的
    * 一次探测，仅在探出 warn/critical 时随结果带出（写侧旁证与缓存，不承担轮询
    * 呈现——面板真相在 GET state 的 state.contextHealth）。ok/unknown 不占字段。 */
   contextHealth?: ContexthealthReport;
 } | {
   ok: false;
+  code: FailCode;
   error: string;
 };
 /** 确定性兜底：事件流事实 → 六段正文草稿（中文，证据一律 HISTORY_REPORTED） */
@@ -402,6 +783,7 @@ type InboxListResult = {
   skipped: number;
 } | {
   ok: false;
+  code: FailCode;
   error: string;
 };
 /** 列出 pending 待取件（新→旧），只读不消费；坏卡跳过并计数（skipped），不再静默 */
@@ -433,6 +815,7 @@ type InboxHistoryResult = {
   cwd?: string;
 } | {
   ok: false;
+  code: FailCode;
   error: string;
 };
 /**
@@ -489,8 +872,11 @@ type InboxLoadResult = {
   hippoWarn?: string;
   /** 延续回执落账说明（0.26 取件即回执）：生成成功/失败的诚实附注；回执卡自身被取件不再产出二次回执，缺省 */
   receiptNote?: string;
+  /** 取件核验降级码（0.27 功能5）：信封验签失败 → SIGNATURE_MISMATCH；git 核验冲突 → GIT_DRIFT；顺利缺省 */
+  warnings?: FailCode[];
 } | {
   ok: false;
+  code: FailCode;
   error: string;
 };
 /** 取件（消费即弃）：pending → archived，附 verifyGit 的 MISMATCH/UNAVAILABLE 警告 */
@@ -537,6 +923,7 @@ type ConfigCardResult = {
   note?: string;
 } | {
   ok: false;
+  code: FailCode;
   error: string;
 };
 /**
@@ -1821,6 +2208,231 @@ type AutoUpgradeSnapshotValue = {
  */
 export declare function maybeAutoUpgradeSnapshot(hostVersion: string | null | undefined, opts?: AutoUpgradeSnapshotOpts): AutoUpgradeSnapshotValue;
 //#endregion
+//#region src/lifeboat2.d.ts
+/** 统一返回契约：ok:true 携带实体，ok:false 只带中文 error（fail-open，绝不抛） */
+type LifeboatOk<T> = {
+  ok: true;
+} & T;
+type LifeboatErr = {
+  ok: false;
+  error: string;
+};
+type LifeboatResult<T> = LifeboatOk<T> | LifeboatErr;
+declare const RESCUE_SNAPSHOT_SCHEMA: 'lifeboat2/rescue-snapshot';
+/** token 用量：只保留调用方确实给出的有限非负数；缺席即字段不出现 */
+type RescueUsage = {
+  totalTokens?: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+};
+/** 水位：usage（分子）/ window（广告窗口，分母）/ ratio（派生比率，三者可各自缺席） */
+type RescueWaterline = {
+  usage?: RescueUsage;
+  window?: number;
+  ratio?: number;
+};
+type SnapshotCore = {
+  schema: typeof RESCUE_SNAPSHOT_SCHEMA;
+  version: 1;
+  waterline: RescueWaterline;
+  compactionCount?: number;
+  harness?: string;
+  machine?: string;
+  sessionId?: string;
+  capturedAt: string;
+  /** 缺席/降级的数据说明（中文，排序后参与 checksum） */
+  missing: string[];
+};
+/** 规范救援快照：checksum 是对 core 的确定性 sha256，不含自身 */
+type RescueSnapshot = SnapshotCore & {
+  checksum: string;
+};
+/** 捕获规范救援快照（纯函数，不抓进程、不读文件） */
+export declare function captureRescueSnapshot(input: unknown): LifeboatResult<{
+  snapshot: RescueSnapshot;
+}>;
+type RescueDiff = {
+  schema: 'lifeboat2/rescue-diff';
+  checksum: {
+    before?: string;
+    after?: string;
+    match?: boolean;
+    beforeValid?: boolean;
+    afterValid?: boolean;
+  };
+  waterline: {
+    beforeRatio?: number;
+    afterRatio?: number;
+    ratioDelta?: number;
+    beforeTotal?: number;
+    afterTotal?: number;
+    totalDelta?: number;
+    beforeWindow?: number;
+    afterWindow?: number;
+  };
+  compaction: {
+    before?: number;
+    after?: number;
+    countDelta?: number;
+    /** 压缩次数增加且两测水位都在场且下降时的净削减 token 数 */
+    lostTokens?: number;
+  };
+  /** 「丢了什么」清单：完整性、水位、压缩、字段缺席，全部中文可读 */
+  lost: string[];
+  /** 非丢失类异常（跨 harness / 跨机器等） */
+  warnings: string[];
+};
+/** 恢复前后 diff：水位变化 / 压缩丢了多少 / 校验和是否一致 */
+export declare function diffRescueSnapshots(before: unknown, after: unknown): LifeboatResult<{
+  diff: RescueDiff;
+}>;
+type RecoveryStep = {
+  id: 'clone' | 'checkout' | 'apply' | 'test';
+  title: string;
+  status: 'ready' | 'blocked';
+  /** 可执行命令/动作，仅在数据齐备时给出；blocked 步骤一律无 action */
+  action?: string;
+  /** 中文说明：齐备说依据，缺字段说为何不编 */
+  note: string;
+};
+/** 四步确定性恢复指引：clone → checkout → apply → test */
+export declare function buildRecoveryPlan(snapshot: unknown, hints?: unknown): LifeboatResult<{
+  plan: {
+    schema: 'lifeboat2/recovery-plan';
+    steps: RecoveryStep[];
+    blockedCount: number;
+    context: {
+      harness?: string;
+      machine?: string;
+      sessionId?: string;
+      capturedAt: string;
+      checksum?: string;
+    };
+    notes: string[];
+  };
+}>;
+/** 校验和比对：从快照字段重算摘要，再与给定期望值比对（不盲信快照自带 checksum） */
+export declare function verifyChecksum(snapshot: unknown, expected: unknown): LifeboatResult<{
+  match: boolean;
+  computed: string;
+  provided: string;
+  /** 快照自带 checksum 是否与按字段重算一致（false = 字段被改过） */
+  storedMatchesComputed?: boolean;
+  reason: string;
+}>;
+type CrashSignalKind = 'max-tokens' | 'ghost-running' | 'compaction-failed';
+type CrashSignal = {
+  kind: CrashSignalKind;
+  /** 事件在流中的下标（证据定位，非会话 seq，不编造） */
+  at: number;
+  detail: string;
+  /** 消毒并截断的事件摘录（可能不存在） */
+  evidence?: string;
+};
+/** 从事件流识别崩溃信号：max-tokens 截断 / ghost running / compaction 失败 */
+export declare function detectCrashSignals(events: unknown): LifeboatResult<{
+  report: {
+    schema: 'lifeboat2/crash-signals';
+    scanned: number;
+    signals: CrashSignal[];
+    notes: string[];
+  };
+}>;
+//#endregion
+//#region src/recovery-card.d.ts
+/** 统一返回契约（lifeboat2 同款）：ok:true 携带实体，ok:false 只带中文 error */
+type RecoveryCardResult = {
+  ok: true;
+  card: RecoveryCardValue | null;
+  note?: string;
+} | {
+  ok: false;
+  error: string;
+};
+/** 恢复卡触发原因闭集 */
+type RecoveryCardTrigger = 'context-warning' | 'pickup-anomaly' | 'both';
+/** 快照水印占比可核对的最短形态（透传 captureRescueSnapshot 的规范快照） */
+type RecoveryCardValue = {
+  schema: 'lifeboat2/recovery-card';
+  version: 1;
+  /** 触发原因（闭集）：预警态 / 取件异常 / 两者 */
+  trigger: RecoveryCardTrigger;
+  /** 预警级别透传（contexthealth 四态闭集；健康报告缺席/不可识别 = unknown） */
+  level: 'ok' | 'warn' | 'critical' | 'unknown';
+  /** 触发依据（中文一句话：级别 / 比率 / 异常证据计数） */
+  basis: string;
+  /** 上游预警依据原文透传（contexthealth basis；消毒截断，缺席不带字段） */
+  healthBasis?: string;
+  /** 崩溃信号（lifeboat2.detectCrashSignals 输出；未执行/失败 = 空数组 + unknowns 注明） */
+  signals: Array<{
+    kind: string;
+    at: number;
+    detail: string;
+    evidence?: string;
+  }>;
+  /** 规范救援快照（现场捕获或透传既有快照；含确定性 checksum 与 missing[]）。
+   * 仅快照捕获极端失败才缺席（unknowns 注明——不编造假快照） */
+  snapshot?: RescueSnapshot;
+  /** 校验和比对结果：仅当调用方给出期望值时在场（verifyChecksum 结果去 ok 信封） */
+  checksumVerify?: {
+    match: boolean;
+    computed: string;
+    provided: string;
+    storedMatchesComputed?: boolean;
+    reason: string;
+  };
+  /** 四步恢复指引（buildRecoveryPlan 透传；无快照的极端失败缺席 + unknowns 注明） */
+  plan?: {
+    schema: 'lifeboat2/recovery-plan';
+    steps: Array<{
+      id: 'clone' | 'checkout' | 'apply' | 'test';
+      title: string;
+      status: 'ready' | 'blocked';
+      action?: string;
+      note: string;
+    }>;
+    blockedCount: number;
+    context: {
+      harness?: string;
+      machine?: string;
+      sessionId?: string;
+      capturedAt: string;
+      checksum?: string;
+    };
+    notes: string[];
+  };
+  /** 数据缺口与降级说明（中文，显式 unknown——缺席的原因，绝不编信号） */
+  unknowns: string[];
+};
+/** 取件核验异常闭集理由（lifecycle.jsonl stage=pickup 的三类核验脱节；与 tools.ts 取侧落账同源） */
+export declare const PICKUP_ANOMALY_REASONS: readonly ['drift_mismatch', 'git_unavailable', 'sig_tampered'];
+/** 输入形态（全部字段可缺省 unknown 防御解析；capturedAt 可注入保证确定性） */
+type RecoveryCardInput = {
+  /** contexthealth 探针报告（level/basis/triggers/ratio；结构松耦合多退少补） */
+  health?: unknown;
+  /** 会话事件流（contexthealth.sessionEventsOf 的只读视图；detectCrashSignals 消费） */
+  events?: unknown;
+  /** 取件核验异常证据清单（string[]，调用方从 lifecycle 台账读出并消毒） */
+  pickupAnomalies?: unknown;
+  /** 既有规范快照（透传复用；缺省现场捕获） */
+  snapshot?: unknown;
+  /** 期望校验和（verifyChecksum 用；64 位 hex 才受理，缺席不比对） */
+  expectedChecksum?: unknown;
+  /** 恢复提示（repoUrl/ref/workdir/testCommand，原样透传 buildRecoveryPlan） */
+  hints?: unknown;
+  sessionId?: unknown;
+  machine?: unknown;
+  harness?: unknown;
+  capturedAt?: unknown;
+};
+/**
+ * 组装可操作恢复卡（纯函数，绝不 throw）。
+ * 未触发（非预警且无取件异常）→ { ok: true, card: null }（按需不出卡）。
+ */
+export declare function buildRecoveryCard(input: unknown): RecoveryCardResult;
+//#endregion
 //#region src/inboxtriage.d.ts
 /** pins.json 文件名（置于 <HANDOFF_HOME>/ 下，与 config.json/lifecycle.jsonl 同屋） */
 export declare const PINS_FILE = "pins.json";
@@ -2219,6 +2831,14 @@ interface TakeoverState {
   /** 0.27 支柱①功能2：机器可校验锚点（按卡 id 索引）。**同 ledger 按需展开**——
    * GET state 带 ?anchor=1 时由路由层并入；无参请求响应零变化。 */
   anchors?: Record<string, HandoffAnchor>;
+  /** 0.3 旗舰3 救生艇 2.0 接线：可操作恢复卡（预警态或取件核验异常时按需产出）。
+   * **buildState 不算恢复卡**（组装保持纯读盘）——GET state 带 ?recovery=1 时由路由层
+   * buildRecoveryCard 并入本字段（contextHealth / ledger 同款「无参请求响应零变化」扩展）：
+   * 触发闸闭集 = contextHealth level ∈ {warn, critical} 或 lifecycle 取件核验异常
+   * （drift_mismatch / git_unavailable / sig_tampered）；未触发 / 组装降级 = 字段缺席。
+   * 卡面含崩溃信号 / 规范快照（确定性 checksum）/ 可选校验和比对 / 四步恢复指引，
+   * 数据缺口显式 unknowns——不编信号、不编基线（lifeboat2 fail-open 纪律）。 */
+  recoveryCard?: RecoveryCardValue;
 }
 /** 启动触发器回写最近一次 maybeAutoUpgradeSnapshot 结果（index.ts 激活处调用；
  * undefined = 清空，如触发器自身异常时让 state 不残留上一进程的旧话） */
@@ -2291,31 +2911,6 @@ export declare function attachRunningIds<T>(res: T, runningIdsOf: () => string[]
  * 给调用方（index.ts 兜 fail-open 降级）。
  */
 export declare function enqueueEnvBackupWrite<T>(fn: () => T): Promise<T>;
-/** 会话控制器最小面（对齐 dsh-api-session-controller 0.2.0-rc.2 的 Remote 形状；多退少补） */
-interface SessionControllerLike {
-  create(request?: {
-    cwd?: string;
-    workspaceId?: string;
-  }): Promise<{
-    sessionId: string;
-  }>;
-  rename(request: {
-    sessionId: string;
-    title: string;
-  }): Promise<unknown>;
-  prompt(request: {
-    requestId: string;
-    sessionId: string;
-    mode: 'queue' | 'steer';
-    content: Array<{
-      type: 'text';
-      text: string;
-    }>;
-    clientTimeZone?: string;
-  }, signal?: AbortSignal): Promise<{
-    accepted: true;
-  }>;
-}
 /** 宿主存活会话服务最小面（SessionStore 结构子集，多退少补）：
  * get 按 id 查存活会话；list 枚举全部存活会话（0.26 第三波接线运行证据用——
  * 旧宿主可能没有，缺席即枚举面降级，get 面不受影响）。 */
@@ -2323,10 +2918,6 @@ interface LiveSessionsLike {
   get?: (id: string) => unknown;
   list?: () => unknown;
 }
-/** 防御式取宿主会话控制器：服务挂在根 ctx（本插件 ctx 未 inject 该服务名，
- * 直接取会 throw「cannot get property without inject」——root 层即可达）。
- * 缺席/形态不符回 undefined（ 规范降级），绝不抛出。 */
-export declare function sessionControllerOf(ctx: unknown): SessionControllerLike | undefined;
 type TakeoverMode = 'take' | 'take_deposit' | 'inbox';
 type TakeoverOutcome = {
   ok: true;
@@ -2334,6 +2925,7 @@ type TakeoverOutcome = {
   title: string;
 } | {
   ok: false;
+  code: FailCode;
   error: string; /** create 成功但后续失败的孤儿会话 id（不隐瞒，可循此清理） */
   sessionId?: string;
 };
@@ -2451,13 +3043,25 @@ export declare function scanMemorySources(deps?: {
   home?: string;
   cwd?: string;
 }): MemorySourceRow[];
-/** 记忆出卡参数（工作台路由与 handoff_memory 工具共用） */
+/** 记忆出卡参数（工作台路由与 handoff_memory 工具共用）。
+ * 0.3-P1 签收策略字段（全部可选，缺省 = 既有行为零破坏；工具入参面未接这些字段，
+ * 程序化调用方可显式盖章——只加字段不改协议）： */
 interface MemoryPushArgs {
   /** 要带的来源键；缺省 = 全部存在的用户级来源 */
   keys?: string[];
   target?: string;
   title?: string;
   lang?: 'zh' | 'en';
+  /** 0.3-P1a 信任态（TRUST_LEVELS 闭集；缺省不盖章——出卡方未核验就不冒充 verified） */
+  trust?: string;
+  /** 0.3-P1a 有效期（ISO8601 串；解析不出如实拒绝出卡——无效时效不冒充有效） */
+  validUntil?: string;
+  /** 0.3-P1a 证据/出处清单（非字符串项过滤，条数/单条长度按 HANDOFF_LIMITS 封顶） */
+  evidence?: string[];
+  /** 0.3-P1d 预期消费方（缺省不限；absorb 闸按键/族匹配过滤） */
+  consumer?: string;
+  /** 0.3-P1d 注入前须人工复核（缺省 false；true 时 absorb 拒绝机器直落） */
+  reviewBeforeInject?: boolean;
 }
 type MemoryPushResult = {
   ok: true;
@@ -2544,6 +3148,15 @@ type AbsorbResult = {
   deduped: number;
   /** 写前原物快照路径（目标原本不存在时缺省） */
   snapshot?: string;
+  /** 0.3-P1a：卡面盖章的信任态（只在卡带 trust=verified 时带出；缺席 = 旧卡未盖章） */
+  trust?: string;
+  /** 0.3-F4 旗舰4 记忆漂移审计：交接快照（卡内建议段条目）vs 吸收后目标文件的
+   * 五类 diff 清单（新增/丢失/过时/矛盾/降级）+ markdown 报告。before 直接取卡——
+   * 卡就是交接时快照的载体，不建任何新存储；行式记忆文件无条目级信任/时效元数据，
+   * 一律按 candidate 计（矛盾/过时/降级在此口径下结构性为空，绝不编）。
+   * markdown 超 16K 字符截断显示（truncated=true；结构化 report 恒完整）。
+   * 审计失败缺省（fail-open：辅助面绝不拦吸收结果）。 */
+  drift?: AbsorbDrift;
   detail: string;
 } | {
   ok: true;
@@ -2561,17 +3174,83 @@ type AbsorbResult = {
   dataDir: string;
   /** true = 记账本 sha 对上，重复 absorb 直接跳过（未再调 hippo CLI） */
   repeat: boolean;
+  /** 0.3-P1a：卡面盖章的信任态（只在卡带 trust=verified 时带出；缺席 = 旧卡未盖章） */
+  trust?: string;
   detail: string;
 } | {
   ok: false;
   error: string;
 };
 /**
+ * 漂移审计结果的**类型别名**形态（不 import memory-drift 的 interface）：命名别名才有
+ * 隐式索引签名，才能过 defineTool 的 JsonValue 契约（contexthealth/ContexthealthReport
+ * 同款仓内惯例）；结构与 memory-drift.DriftReport 逐字段一致，赋值即收。
+ */
+type AbsorbDriftReport = {
+  at: number;
+  atIso: string;
+  beforeCount: number;
+  afterCount: number;
+  added: Array<{
+    key: string;
+    content: string;
+    trust: string;
+    source: string;
+  }>;
+  lost: Array<{
+    key: string;
+    content: string;
+    trust: string;
+    source: string;
+  }>;
+  stale: Array<{
+    key: string;
+    validUntil: number;
+    trust: string;
+    side?: string;
+  }>;
+  conflicts: Array<{
+    key: string;
+    reason: string;
+    detail: string;
+    beforeContent?: string;
+    afterContent?: string;
+    side?: string;
+  }>;
+  downgrades: Array<{
+    key: string;
+    from: string;
+    to: string;
+  }>;
+  totals: {
+    added: number;
+    lost: number;
+    stale: number;
+    conflicts: number;
+    downgrades: number;
+  };
+};
+type AbsorbDrift = {
+  report: AbsorbDriftReport;
+  markdown: string;
+  truncated?: boolean;
+};
+/**
+ * 记忆漂移审计（0.3-F4 旗舰4 接线，纯函数）：吸收即记忆「恢复」动作——
+ * before = 卡内「建议加载」段条目（交接时快照记忆，卡就是快照载体，不建任何新存储），
+ * after = 吸收后目标文件条目（memoryEntriesFromLines 逐行映射）。五类清单经
+ * auditDrift 出（新增 = 目标有卡无；丢失 = 卡有目标无——截断丢弃的条目即在此如实现身；
+ * 行式记忆无条目级信任/时效元数据 → 矛盾/过时/降级结构性为空，绝不编），
+ * markdown 经 renderDriftReport 渲染。任何失败返回 undefined（fail-open：
+ * 辅助面异常绝不拦吸收结果、绝不编清单）。
+ */
+export declare function driftAuditOf(beforeEntries: readonly AbsorbEntry[], afterText: string, nowMs: number): AbsorbDrift | undefined;
+/**
  * 记忆卡吸收核心（可脱离 host 单测）。全流程：
  * 参数校验 → 目标解析（target=hippo-db 走专用 CLI 导入分支 absorbHippoDb；
  * 文件目标走闭集注册表 + 会话存储守门）→ 读 archived 卡（未取件明确拒）
  * → axis=memory 校验 → 建议段解析 + sha 去重 → confirm 闸（缺省拒 + 计划回显）
- * → 快照 → tmp+rename 落盘 → lifecycle absorbed-write 留痕。
+ * → 快照 → tmp+rename 落盘 → lifecycle absorbed-write 留痕 → 0.3-F4 漂移审计随回执。
  * 任何失败都只回 { ok: false, error }，不抛异常。
  */
 export declare function absorbCard(args: AbsorbArgs, deps?: AbsorbDeps): AbsorbResult;
@@ -2972,6 +3651,11 @@ export declare function skillRegistrations(): SkillRegistration[];
  *   产出的 JSON 可直接喂 sha256；字段插入顺序不影响结果。
  * - **适配器是桩**：fromClaudeCode / fromCodex / fromDsh / toDsh 只做结构性字段映射，
  *   返回值一律 `verified:false` + notes「未实机验证」；没有实机样本就不冒充完整适配。
+ * - **P1 语义字段（0.3 PLAN §四）只加字段不改协议**：trust/validUntil/evidence（信任与时效）、
+ *   returnTo/accepts/returns/priority/timeout（跨 agent 通信）、browserScene（浏览器现场，
+ *   红线：不存 cookie、不驱动浏览器）、governance（记忆治理签收策略）全部走 extras 通道；
+ *   解析端（parseTrustMeta 等四入口）对字段缺席返回 meta=undefined——旧卡零破坏；
+ *   conformance 对字段缺席零新增违规；白名单外的键如实丢弃并标注，凭据形态键红线剥离。
  *
  * 集成面（本模块不改任何现有文件；主代理负责接线）：
  * ```
@@ -3013,6 +3697,18 @@ export declare const HANDOFF_LIMITS: {
   readonly structuredKey: 64;
   readonly structuredEntries: 100;
   readonly structuredDepth: 6;
+  readonly trust: 32;
+  readonly validUntil: 64;
+  readonly evidenceItems: 32;
+  readonly evidenceItem: 500;
+  readonly returnTo: 300;
+  readonly schemaRef: 200;
+  readonly priority: 16;
+  readonly browserSites: 50;
+  readonly site: 300;
+  readonly handbackNote: 300;
+  readonly governanceString: 200;
+  readonly governanceSources: 50;
 };
 /** 六段卡面（与 @agent-handoff/core 的 CardSections 同形，本地定义避免新依赖） */
 interface HandoffSectionsV1 {
@@ -3164,174 +3860,6 @@ export declare function fromCodex(raw: unknown): HandoffAdapterResult;
 export declare function fromDsh(raw: unknown): HandoffAdapterResult;
 /** v1 → DSH 原生六段卡（桩：未实机验证；v1 全量字段寄存 extras.handoffCard） */
 export declare function toDsh(card: HandoffCardV1): ToDshResult;
-//#endregion
-//#region src/receipt-bus.d.ts
-/**
- * 交接回执总线（0.3 旗舰5）：可审计 / 可导出的**交付证据层**。
- *
- * 与 src/receipt.ts（0.26「延续回执卡」）的边界：那是取件端点挂接力链的一张卡
- * （extras.receipt.for/picked_at/...，随卡消费即弃）；这里是更高一层的审计台账——
- * 每次交接产出一条结构化 Receipt，四种格式导出（json / markdown / otlp / mcp-event），
- * 跨交接聚合出卡死告警，可幂等合并、可 JSONL 落账。两者不互相调用、不重复语义。
- *
- * 补的空白：#9922 / #6444 的「交付不可见」——结果是否回到请求者、是否重复投递、
- * goal 是否卡死。本模块只做**数据与证据**，不做 transport、不做编排、不新增工具名。
- *
- * 纪律：
- * - **fail-open**：任何失败返回 `{ ok:false, error }`，绝不 throw、绝不拦主流程；
- * - 纯函数：时间 / id / 时钟 / 阈值全部可注入，零新 npm 依赖，零 IO（读写由接线方做）；
- * - 输入结构性类型自包含：不 import 仓内其它模块，避免拖进出卡管线；
- * - 字符串消毒：控制字符 / ANSI / 换行注入剥离 + 截断 + 路径穿越段剔除（resultRef /
- *   cardId / dropped 可能带路径语义）；导出侧再按格式做 markdown 转义；
- * - 闭集：action = take|reply|archive，format = json|markdown|otlp|mcp-event。
- *
- * 集成面接线立约（本模块不改 tools.ts / client.ts / server.ts / index.ts）：
- * ```
- * const made = makeReceipt({ cardId, who, machine, reader, action, delivered, confirmed },
- *                          { clock: () => new Date(), idgen: randomUUID })
- * if (made.ok) {
- *   const out = renderReceipt(made.receipt, 'otlp')            // 推 OTel
- *   const line = appendLedgerLine(made.receipt)                // 接线方 writeFileSync(line.line)
- * }
- * const alerts = detectStalls(cards, parseLedger(text).receipts ?? [])
- * ```
- *
- * @module dsh-takeover/receipt-bus
- */
-/** 交接动作闭集 */
-export declare const RECEIPT_ACTIONS: readonly ['take', 'reply', 'archive'];
-type ReceiptAction = (typeof RECEIPT_ACTIONS)[number];
-/** 导出格式闭集 */
-export declare const RECEIPT_FORMATS: readonly ['json', 'markdown', 'otlp', 'mcp-event'];
-type ReceiptFormat = (typeof RECEIPT_FORMATS)[number];
-/** 告警类型闭集（三类卡死场景，见 detectStalls） */
-export declare const STALL_CODES: readonly ['goal_stalled', 'duplicate_delivery', 'confirm_timeout'];
-type StallCode = (typeof STALL_CODES)[number];
-/**
- * 一条交接回执。字段立约：
- * - `id` 回执自身 id（可注入 idgen）；`cardId` 被交接的卡；
- * - `who` 谁交的 / `when` 何时（ISO8601）/ `machine` 哪台机 / `reader` 哪个读取器；
- * - `action` 交接动作；`delivered` 是否已投递；`confirmed` 对方是否确认；
- * - `resultRef?` 结果回传引用（可为空）；`dropped[]` 丢了什么（逐条净化去重）。
- */
-interface Receipt {
-  id: string;
-  cardId: string;
-  who: string;
-  when: string;
-  machine: string;
-  reader: string;
-  action: ReceiptAction;
-  delivered: boolean;
-  confirmed: boolean;
-  resultRef?: string;
-  dropped: string[];
-}
-/** 可注入依赖：时钟与时间 id 生成器（测试确定性，默认取真实时间 / randomUUID） */
-interface ReceiptDeps {
-  clock?: () => Date;
-  idgen?: () => string;
-}
-/** makeReceipt 入参（结构性自包含；cardId 必填，其余缺省走合理默认） */
-interface MakeReceiptParams {
-  cardId: string;
-  who?: string;
-  when?: Date | string | number;
-  machine?: string;
-  reader?: string;
-  action?: ReceiptAction | string;
-  delivered?: boolean;
-  confirmed?: boolean;
-  resultRef?: string;
-  dropped?: string[];
-}
-/** detectStalls 的卡面结构（宽松结构：roundsStarted 可在卡顶或 goal 对象内） */
-interface StallCard {
-  id: string;
-  goal?: unknown;
-  roundsStarted?: number;
-  createdAt?: Date | string | number;
-  deadlineAt?: Date | string | number;
-}
-/** detectStalls 可选配置（时钟 / 超期阈值 / confirm 超时阈值均可注入） */
-interface StallOptions {
-  now?: () => Date;
-  staleMs?: number;
-  confirmTimeoutMs?: number;
-}
-/** 卡死告警：code 闭集 + 涉及卡 + 人读细节 + 证据回执 id（+ 重复次数） */
-interface StallWarning {
-  code: StallCode;
-  cardId: string;
-  detail: string;
-  receiptIds: string[];
-  count?: number;
-}
-type MakeReceiptResult = {
-  ok: true;
-  receipt: Receipt;
-} | {
-  ok: false;
-  error: string;
-};
-type RenderReceiptResult = {
-  ok: true;
-  format: ReceiptFormat;
-  text: string;
-} | {
-  ok: false;
-  error: string;
-};
-type StallResult = {
-  ok: true;
-  warnings: StallWarning[];
-} | {
-  ok: false;
-  error: string;
-};
-type MergeResult = {
-  ok: true;
-  receipts: Receipt[];
-} | {
-  ok: false;
-  error: string;
-};
-type AppendResult = {
-  ok: true;
-  line: string;
-} | {
-  ok: false;
-  error: string;
-};
-type ParseResult = {
-  ok: true;
-  receipts: Receipt[];
-  skipped: number;
-} | {
-  ok: false;
-  error: string;
-};
-/** 生成一条规范回执；时钟/id 可注入 → 同参同依赖逐字可复现 */
-export declare function makeReceipt(params: MakeReceiptParams, deps?: ReceiptDeps): MakeReceiptResult;
-/** 导出成 json / markdown / otlp / mcp-event 四格式之一（文本末尾带换行） */
-export declare function renderReceipt(receipt: unknown, format: ReceiptFormat | string): RenderReceiptResult;
-/**
- * 卡死检测：三类告警——
- * 1. `goal_stalled`：卡有 goal 且 roundsStarted=0，超过阈值（deadlineAt 或 createdAt+staleMs）；
- * 2. `duplicate_delivery`：同一 cardId 出现多次 delivered=true（#6444 重复投递）；
- * 3. `confirm_timeout`：delivered=true 且 confirmed=false，距 when 超过阈值。
- * 坏卡/坏时间如实跳过（不编造告警）；告警按 cardId + code 排序，结果可复现。
- */
-export declare function detectStalls(cards: unknown, receipts: unknown, options?: StallOptions): StallResult;
-/** 幂等合并：按 id 去重；同 id 冲突保留 when 最新的一条（when 相同则后输入者胜） */
-export declare function mergeReceipts(a: unknown, b: unknown): MergeResult;
-/**
- * 生成待追加的 JSONL 单行（末尾带 \n；读写由接线方负责，本函数不碰 IO）。
- * 入参可为回执对象或单行 JSON 字符串；拒收换行注入 / 超长行 / 坏 JSON。
- */
-export declare function appendLedgerLine(line: unknown): AppendResult;
-/** 解析 JSONL 台账（字符串或多行数组）；坏行跳过并计数，空行忽略，绝不 throw */
-export declare function parseLedger(lines: unknown): ParseResult;
 //#endregion
 //#region src/timing-economics.d.ts
 /**
@@ -3651,312 +4179,7 @@ export declare function mergeTeamStates(states: unknown): TeamMergeResult;
  */
 export declare function needsHumanAttention(states: unknown): NeedsHumanResult;
 //#endregion
-//#region src/cross-device.d.ts
-/**
- * 跨设备签收面（0.3 战略 §2.2）：把「单机同步盘」升级为「多设备接管平面」的
- * 只读状态视图——手机 / 平板 / 另一台机看到同一张交接卡，只读签收、点「我来接」
- * 后回灌。本模块**只做状态视图与幂等入口**，明确不做远程控制内核 / 设备授权 /
- * 推送网关（dsh-mobile 红海 + 新安全边界），不新增工具名、不新增网络监听。
- *
- * 纪律（与仓库既有模块一致）：
- * - **纯函数**：不读盘、不取当前时刻、不掷随机。需要「现在」的调用方显式传
- *   nowMs；缺省时沿用 card.updatedAt，保证同输入同输出；
- * - **fail-open**：任何非法输入返回 { ok:false, error }，绝不 throw；
- * - **闭集**：状态六态、事件六态，闭集外一律拒绝（archived 是终态，不可回 taken）；
- * - **自包含**：只定义本模块的结构类型，不 import @agent-handoff/core 或任何依赖；
- * - **字符串消毒**：id 走安全白名单（去路径分隔符/控制字符后校验），title/source/
- *   label 走单行净化（ANSI/控制字符剥离 + 换行压空格 + 截断）。
- *
- * 返回值统一 { ok:true, ... } | { ok:false, error }；isStale 也遵循此规范，
- * 布尔结论在 ok 分支的 `stale` 字段里（不直接返回 boolean，避免误用真值）。
- *
- * @module dsh-takeover/cross-device
- */
-/** 跨设备状态六态闭集（与 PLAN-0.3.md §2.2 六态逐字对齐） */
-export declare const DEVICE_STATES: readonly ['delivered', 'acknowledged', 'taken', 'replied', 'archived', 'stale'];
-/** 驱动状态机的事件闭集（闭集外的事件一律 fail-open 拒绝） */
-export declare const DEVICE_EVENTS: readonly ['deliver', 'acknowledge', 'take', 'reply', 'archive', 'expire'];
-type DeviceState = (typeof DEVICE_STATES)[number];
-type DeviceEvent = (typeof DEVICE_EVENTS)[number];
-type DeviceKind = 'phone' | 'tablet' | 'desktop' | 'other';
-/** 设备引用：id 必填（消毒后非空），kind/label 可选。也允许直接传字符串 id */
-interface DeviceRef {
-  id: string;
-  kind?: DeviceKind;
-  label?: string;
-}
-type DeviceInput = DeviceRef | string;
-/**
- * 卡片自包含结构（只取签收面需要的事实：身份 / 标题 / 来源 / 更新时间 / 状态 / 归属）。
- * 输入允许是任意形态，内部防御式归一；缺字段给空串 / 0，不推断、不编造。
- */
-interface CrossDeviceCard {
-  id: string;
-  title: string;
-  source: string;
-  state: DeviceState;
-  /** 最后活动时间（epoch ms）；stale 判定与确定性排序都以此为准 */
-  updatedAt: number;
-  /** 接管方设备 id（state=taken/replied 时标识归属） */
-  takenBy?: string;
-  /** 签收方设备 id */
-  acknowledgedBy?: string;
-}
-/** 一次接管的不可变事实（幂等键 = cardId；deviceId 决定归属） */
-interface ClaimReceipt {
-  cardId: string;
-  deviceId: string;
-  at: number;
-}
-/** 签收面单卡条目（只读：id / title / source / 更新时间 / 状态，五字段不多不少） */
-interface DeviceInboxItem {
-  id: string;
-  title: string;
-  source: string;
-  updatedAt: number;
-  state: DeviceState;
-}
-/** 签收面四分组 */
-interface DeviceInboxGroups {
-  /** 需要我接的：delivered / acknowledged（无人接管），或 taken/replied 但归属未知 */
-  needsMe: DeviceInboxItem[];
-  /** 我已接的：taken / replied 且 takenBy === 本设备 */
-  mine: DeviceInboxItem[];
-  /** 已归档 */
-  archived: DeviceInboxItem[];
-  /** 已失效 */
-  stale: DeviceInboxItem[];
-}
-/** 签收面视图（四分组 + 诚实计数：坏卡跳过数、他设备持有的卡数） */
-interface DeviceInboxView {
-  device: DeviceRef;
-  groups: DeviceInboxGroups;
-  /** 通过消毒与形态校验的有效卡数 */
-  total: number;
-  /** 形态非法被跳过的卡数（坏卡不破坏整屏） */
-  skipped: number;
-  /** taken/replied 且明确归属他设备的卡数：不属于「我」的任何分组，单独计数不隐藏 */
-  otherDevices: number;
-}
-type TransitionResult = {
-  ok: true;
-  card: CrossDeviceCard;
-  from: DeviceState;
-  to: DeviceState;
-  event: DeviceEvent;
-} | {
-  ok: false;
-  error: string;
-};
-type InboxResult = ({
-  ok: true;
-} & DeviceInboxView) | {
-  ok: false;
-  error: string;
-};
-type ClaimResult = {
-  ok: true;
-  card: CrossDeviceCard;
-  receipt: ClaimReceipt;
-  idempotent: boolean;
-  created: boolean;
-} | {
-  ok: false;
-  error: string;
-};
-type StaleResult = {
-  ok: true;
-  stale: boolean;
-  state: DeviceState;
-  ageMs: number;
-  ttlMs: number;
-} | {
-  ok: false;
-  error: string;
-};
-/**
- * 状态机迁移：按 DEVICE_TRANSITIONS 校验合法性，非法迁移 fail-open 返回 { ok:false, error }。
- * `take` 事件写入 takenBy=本设备，`acknowledge` 写入 acknowledgedBy=本设备；
- * 其余字段原样保留，updatedAt 取可选 nowMs（缺省沿用卡片原值，保持纯函数确定性）。
- */
-export declare function transitionState(card: unknown, event: unknown, device: DeviceInput, nowMs?: number): TransitionResult;
-/**
- * 渲染只读签收面，四分组：需要我接的 / 我已接的 / 已归档 / 已失效。
- * - delivered/acknowledged（无人接管）→ needsMe；taken/replied 归属未知 → needsMe；
- * - taken/replied 且 takenBy===本设备 → mine；明确归属他设备 → 不进四组，计入 otherDevices；
- * - archived → archived；stale → stale。
- * 坏卡跳过不破坏整屏（skipped 计数）；排序确定性：updatedAt 降序、id 升序。
- */
-export declare function renderDeviceInbox(cards: unknown, device: DeviceInput): InboxResult;
-/**
- * 幂等接管（防两设备同时接同一棒）。判定顺序：
- * 1) receipts 中已有他设备回执 → 拒绝（冲突）；
- * 2) receipts 中已有本设备回执 → 成功且 idempotent=true / created=false（返回原回执）；
- * 3) 卡片已 taken 但归属他设备（或未知）且无回执 → 拒绝；
- * 4) 卡片已 taken 且归属本设备（回执未同步）→ 成功且 idempotent=true（at 沿用 updatedAt）；
- * 5) 其余交给状态机：delivered/acknowledged → taken，生成新回执（created=true）。
- * receipts 非数组（且非 null/undefined）→ fail-open 拒绝。
- */
-export declare function claimCard(card: unknown, device: DeviceInput, receipts: unknown, nowMs?: number): ClaimResult;
-/**
- * 陈旧判定：ageMs = nowMs - card.updatedAt（负值按 0 处理，未来时间戳不误判）。
- * - state=stale → 恒 true；
- * - state=archived → 恒 false（已归档是终态，不复活成 stale）；
- * - 其余 → ageMs >= ttlMs 即陈旧（边界含等号）。
- * nowMs/ttlMs 非法与坏卡一律 fail-open 返回 { ok:false, error }。
- */
-export declare function isStale(card: unknown, nowMs: number, ttlMs: number): StaleResult;
-//#endregion
-//#region src/lifeboat2.d.ts
-/** 统一返回契约：ok:true 携带实体，ok:false 只带中文 error（fail-open，绝不抛） */
-type LifeboatOk<T> = {
-  ok: true;
-} & T;
-type LifeboatErr = {
-  ok: false;
-  error: string;
-};
-type LifeboatResult<T> = LifeboatOk<T> | LifeboatErr;
-declare const RESCUE_SNAPSHOT_SCHEMA: 'lifeboat2/rescue-snapshot';
-/** token 用量：只保留调用方确实给出的有限非负数；缺席即字段不出现 */
-type RescueUsage = {
-  totalTokens?: number;
-  inputTokens?: number;
-  outputTokens?: number;
-  cacheReadTokens?: number;
-  cacheWriteTokens?: number;
-};
-/** 水位：usage（分子）/ window（广告窗口，分母）/ ratio（派生比率，三者可各自缺席） */
-type RescueWaterline = {
-  usage?: RescueUsage;
-  window?: number;
-  ratio?: number;
-};
-type SnapshotCore = {
-  schema: typeof RESCUE_SNAPSHOT_SCHEMA;
-  version: 1;
-  waterline: RescueWaterline;
-  compactionCount?: number;
-  harness?: string;
-  machine?: string;
-  sessionId?: string;
-  capturedAt: string;
-  /** 缺席/降级的数据说明（中文，排序后参与 checksum） */
-  missing: string[];
-};
-/** 规范救援快照：checksum 是对 core 的确定性 sha256，不含自身 */
-type RescueSnapshot = SnapshotCore & {
-  checksum: string;
-};
-/** 捕获规范救援快照（纯函数，不抓进程、不读文件） */
-export declare function captureRescueSnapshot(input: unknown): LifeboatResult<{
-  snapshot: RescueSnapshot;
-}>;
-type RescueDiff = {
-  schema: 'lifeboat2/rescue-diff';
-  checksum: {
-    before?: string;
-    after?: string;
-    match?: boolean;
-    beforeValid?: boolean;
-    afterValid?: boolean;
-  };
-  waterline: {
-    beforeRatio?: number;
-    afterRatio?: number;
-    ratioDelta?: number;
-    beforeTotal?: number;
-    afterTotal?: number;
-    totalDelta?: number;
-    beforeWindow?: number;
-    afterWindow?: number;
-  };
-  compaction: {
-    before?: number;
-    after?: number;
-    countDelta?: number;
-    /** 压缩次数增加且两测水位都在场且下降时的净削减 token 数 */
-    lostTokens?: number;
-  };
-  /** 「丢了什么」清单：完整性、水位、压缩、字段缺席，全部中文可读 */
-  lost: string[];
-  /** 非丢失类异常（跨 harness / 跨机器等） */
-  warnings: string[];
-};
-/** 恢复前后 diff：水位变化 / 压缩丢了多少 / 校验和是否一致 */
-export declare function diffRescueSnapshots(before: unknown, after: unknown): LifeboatResult<{
-  diff: RescueDiff;
-}>;
-type RecoveryStep = {
-  id: 'clone' | 'checkout' | 'apply' | 'test';
-  title: string;
-  status: 'ready' | 'blocked';
-  /** 可执行命令/动作，仅在数据齐备时给出；blocked 步骤一律无 action */
-  action?: string;
-  /** 中文说明：齐备说依据，缺字段说为何不编 */
-  note: string;
-};
-/** 四步确定性恢复指引：clone → checkout → apply → test */
-export declare function buildRecoveryPlan(snapshot: unknown, hints?: unknown): LifeboatResult<{
-  plan: {
-    schema: 'lifeboat2/recovery-plan';
-    steps: RecoveryStep[];
-    blockedCount: number;
-    context: {
-      harness?: string;
-      machine?: string;
-      sessionId?: string;
-      capturedAt: string;
-      checksum?: string;
-    };
-    notes: string[];
-  };
-}>;
-/** 校验和比对：从快照字段重算摘要，再与给定期望值比对（不盲信快照自带 checksum） */
-export declare function verifyChecksum(snapshot: unknown, expected: unknown): LifeboatResult<{
-  match: boolean;
-  computed: string;
-  provided: string;
-  /** 快照自带 checksum 是否与按字段重算一致（false = 字段被改过） */
-  storedMatchesComputed?: boolean;
-  reason: string;
-}>;
-type CrashSignalKind = 'max-tokens' | 'ghost-running' | 'compaction-failed';
-type CrashSignal = {
-  kind: CrashSignalKind;
-  /** 事件在流中的下标（证据定位，非会话 seq，不编造） */
-  at: number;
-  detail: string;
-  /** 消毒并截断的事件摘录（可能不存在） */
-  evidence?: string;
-};
-/** 从事件流识别崩溃信号：max-tokens 截断 / ghost running / compaction 失败 */
-export declare function detectCrashSignals(events: unknown): LifeboatResult<{
-  report: {
-    schema: 'lifeboat2/crash-signals';
-    scanned: number;
-    signals: CrashSignal[];
-    notes: string[];
-  };
-}>;
-//#endregion
 //#region src/memory-drift.d.ts
-/**
- * 记忆漂移审计（0.3 旗舰 4）：交接时做「运输 + 公证」，不建第 4 套记忆库。
- *
- * 与 src/memory.ts 的分工：那里负责把各 agent 的记忆文件打包成卡（存储/运输载体），
- * 本模块不重复打包，只在交接前后对「记忆条目」做第三方公证：
- * 快照 → 跨 harness 恢复后 diff → 输出新增/丢失/过时/矛盾/降级五类清单 → 人可读报告。
- *
- * 信任模型（Anthropic 记忆研究）：每条记忆带 trust 四态与 validUntil 保质期——
- * - candidate：候选，只提示不注入；verified：已核实，可注入；
- * - disputed：有争议（禁止盲信）；superseded：已被取代。
- *
- * 纪律：纯函数、零依赖、不新增工具名、不碰文件系统/时钟（时间一律由 nowMs 注入）；
- * 所有入口 fail-open——任何非法输入返回 { ok: false, error }，绝不向外抛异常；
- * 字符串字段消毒（控制字符剥离 + 空白折叠 + 长度封顶），trust / format 闭集校验。
- * @module dsh-takeover/memory-drift
- */
 /** 信任态闭集（与 PLAN-0.3 P1 对齐；闭值之外一律视为非法条目） */
 export declare const TRUSTS: readonly Trust[];
 type Trust = 'candidate' | 'verified' | 'disputed' | 'superseded';
@@ -4089,6 +4312,15 @@ export declare function auditDrift(before: unknown, after: unknown, nowMs: unkno
  * candidate / 过期 / disputed / superseded 进 hints（只提示，绝不注入）。
  */
 export declare function filterInjectable(entries: unknown, nowMs: unknown): FilterResult;
+/**
+ * 行式记忆文本 → 审计条目（0.3-F4 接线追加）：每个非空 trim 行 = 一条记忆条目。
+ * key = 行内容 sha256（与 absorb 写回去重哈希同口径——同键 ⟺ 同行，前后比对逐行精确）；
+ * trust 恒 'candidate'：行式记忆文件不带条目级信任元数据，一律按「未核实」计——
+ * 不冒充 verified，也绝不因此编造矛盾/降级（矛盾/过时/降级类别在此口径下如实为空，
+ * 由 auditDrift 的诚实空清单呈现）。evidence 空数组、source 'unknown'；
+ * 条目数封顶 MAX_ENTRIES。非字符串输入 → 空数组（fail-open，绝不抛）。
+ */
+export declare function memoryEntriesFromLines(text: unknown): unknown[];
 /** 人可读报告：markdown（分节清单 + 元信息）或 json（结构化审计结果原样序列化） */
 export declare function renderDriftReport(report: unknown, format: unknown): RenderResult;
 //#endregion
@@ -4240,7 +4472,7 @@ export declare function previewSharePackage(raw: unknown): PreviewShareResult;
 export declare function landSharePackage(pkg: unknown, target: ShareLandTarget): LandShareResult;
 //#endregion
 //#region src/v3-store.d.ts
-/** 三类台账文件名（单一出处） */
+/** 四类台账文件名（单一出处） */
 export declare const V3_RECEIPTS_FILE = "receipts.jsonl";
 export declare const V3_TEAM_FILE = "team.jsonl";
 export declare const V3_DEVICES_FILE = "devices.jsonl";
@@ -4316,6 +4548,25 @@ export declare function loadDeviceStates(dir?: string): V3LoadDevicesResult;
 export declare function escHtml(v: unknown): string;
 /** 决策条：把 v3/decision 的 buildDecisionBasis 输出渲染成一条可操作提示 */
 export declare function renderDecisionStrip(decision: unknown): string;
+/**
+ * 恢复卡只读视图（0.3-F3 救生艇 2.0 接线）：把 buildRecoveryCard 输出规整成
+ * 面板条可直接渲染的最小字段。纯展示规整，不做任何恢复动作、不执行 steps 里的
+ * 命令串（那是数据不是指令）。输入非法 / 非 ok 信封 / 缺 trigger → null（零渲染）。
+ * steps 保留结构化三字段，文案（受阻标注等）由消费端按 locale 拼。
+ */
+export declare function recoveryCardView(card: unknown): {
+  trigger: string;
+  level: string;
+  basis: string;
+  steps: Array<{
+    title: string;
+    blocked: boolean;
+    action?: string;
+  }>;
+  blockedCount: number;
+  checksum?: string;
+  unknowns: string[];
+} | null;
 /** 团队面板：needsHumanAttention + mergeTeamStates 的可读视图（无数据时如实空态） */
 export declare function renderTeamPanel(attention: unknown, merged: unknown): string;
 /** 设备签收面：renderDeviceInbox 的四分组只读视图 */
@@ -4338,5 +4589,5 @@ export declare const name = "dsh-takeover";
 export declare const inject: string[];
 export declare function apply(ctx: Context): void;
 //#endregion
-export type { AbsorbArgs, AbsorbDeps, AbsorbEntry, AbsorbResult, AbsorbTargetDef, AddressBucket, AddressedRow, AlmanacLifeboatTarget, AlmanacRelayStats, AlmanacStats, AppendResult, ApplyResult, AutoUpgradeSnapshotOpts, AutoUpgradeSnapshotValue, BackupEntryBlob, BackupManifestRead, BackupResult, BackupRow, CardAxis, CardPayload, ChainStep, ClaimReceipt, ClaimRecord, ClaimState, ConfigCardPayload, ConfigCardResult, ConsumeDistillResult, ContexthealthAction, ContexthealthLevel, ContexthealthProjection, ContexthealthReport, CrossDeviceCard, DeviceInboxGroups, DeviceInboxItem, DeviceInboxView, DeviceInput, DeviceRecord, DeviceRef, DeviceState, DistillProduceResult, DoctorIssue, DoctorKind, DoctorReport, DoctorSeverity, DriftHint, DriftReport, DryRunResult, DshNativeCardStub, EnvBackupStateFile, FlightStamp, FlightVerdict, FlightcheckCheck, FlightcheckOptions, FlightcheckResult, FlightcheckSections, ForeignCandidate, ForeignEnv, ForeignListResult, ForeignListRow, ForeignPreviewResult, ForeignProvider, ForeignReadArgs, ForeignReadResult, ForeignReaders, ForeignResolve, ForeignSkeleton, ForeignSummary, ForeignTurn, HandoffAdapterResult, HandoffAnchorV1, HandoffCardV1, HandoffDiffEntry, HandoffDiffResult, HandoffParseOk, HandoffParseResult, HandoffSectionsV1, HandoffSerializeResult, HandoffSignatureV1, HandoffSourceV1, HandoffValidationResult, HandoffViolation, HippoImportRunResult, HippoLedgerEntry, HippoRunner, HippoSidecarInfo, HistoryItem, InboxHistoryResult, InboxItem, InboxListResult, InboxLoadResult, InboxSearchHit, InboxSearchOptions, InboxSearchResult, InjectArgs, InjectDeps, InjectPlan, InjectPlanItem, InjectPlanResult, InjectResult, InjectTargetDef, LedgerCounts, LedgerWindow, LiveSessionsLike, MakeReceiptParams, MakeReceiptResult, ManifestFileRow, MemoryEntry, MemoryPushArgs, MemoryPushResult, MemorySnapshot, MemorySourceDef, MemorySourceRow, MemoryStoreDef, MemoryStoreEntry, MergeResult, OutboundTarget, ParseResult, PendingRow, PreflightCard, PreflightCheck, PreflightCheckState, PreflightInput, PreflightKind, PreflightVerdict, PreflightWound, ProbeResult, ProduceSnapshotOptions, ProviderRow, PushArgs, PushResult, Receipt, ReceiptCardResult, ReceiptDeps, ReceiptEvidence, ReceiptExtras, RelayChain, RelayLedger, RelayLedgerRecord, RenderReceiptResult, RepoBaseline, RescueDiff, RescueSnapshot, RestoreDiffRow, RestoreResult, ResumeSkillSpec, ScopeFile, SessionControllerLike, SessionFacts, ShareCardInput, ShareManifest, SharePackage, StallCard, StallOptions, StallResult, StallWarning, StoreEntriesRead, SyncConfig, SyncOutcome, SyncStatus, TakeoverMode, TakeoverOutcome, TakeoverState, TakeoverSwitches, TeamWorkerState, TeamWorkerStatus, TimingResult, ToDshResult, Trust, UnjoinedRow, V3AppendResult, V3LoadDevicesResult, V3LoadReceiptsResult, V3LoadTeamResult, VerifyFacts, ZombieEntry };
+export type { AbsorbArgs, AbsorbDeps, AbsorbEntry, AbsorbResult, AbsorbTargetDef, AddressBucket, AddressedRow, AlmanacLifeboatTarget, AlmanacRelayStats, AlmanacStats, AppendResult, ApplyResult, AutoUpgradeSnapshotOpts, AutoUpgradeSnapshotValue, BackupEntryBlob, BackupManifestRead, BackupResult, BackupRow, CardAxis, CardPayload, ChainStep, ClaimReceipt, ClaimRecord, ClaimState, ConfigCardPayload, ConfigCardResult, ConsumeDistillResult, ContexthealthAction, ContexthealthLevel, ContexthealthProjection, ContexthealthReport, CrossDeviceCard, DeviceInboxGroups, DeviceInboxItem, DeviceInboxView, DeviceInput, DeviceRecord, DeviceRef, DeviceState, DistillProduceResult, DoctorIssue, DoctorKind, DoctorReport, DoctorSeverity, DriftHint, DriftReport, DryRunResult, DshNativeCardStub, EnvBackupStateFile, FlightStamp, FlightVerdict, FlightcheckCheck, FlightcheckOptions, FlightcheckResult, FlightcheckSections, ForeignCandidate, ForeignEnv, ForeignListResult, ForeignListRow, ForeignPreviewResult, ForeignProvider, ForeignReadArgs, ForeignReadResult, ForeignReaders, ForeignResolve, ForeignSkeleton, ForeignSummary, ForeignTurn, HandoffAdapterResult, HandoffAnchorV1, HandoffCardV1, HandoffDiffEntry, HandoffDiffResult, HandoffParseOk, HandoffParseResult, HandoffSectionsV1, HandoffSerializeResult, HandoffSignatureV1, HandoffSourceV1, HandoffValidationResult, HandoffViolation, HippoImportRunResult, HippoLedgerEntry, HippoRunner, HippoSidecarInfo, HistoryItem, InboxHistoryResult, InboxItem, InboxListResult, InboxLoadResult, InboxSearchHit, InboxSearchOptions, InboxSearchResult, InjectArgs, InjectDeps, InjectPlan, InjectPlanItem, InjectPlanResult, InjectResult, InjectTargetDef, LedgerCounts, LedgerWindow, LiveSessionsLike, MakeReceiptParams, MakeReceiptResult, ManifestFileRow, MemoryEntry, MemoryPushArgs, MemoryPushResult, MemorySnapshot, MemorySourceDef, MemorySourceRow, MemoryStoreDef, MemoryStoreEntry, MergeResult, OutboundTarget, ParseResult, PendingRow, PreflightCard, PreflightCheck, PreflightCheckState, PreflightInput, PreflightKind, PreflightVerdict, PreflightWound, ProbeResult, ProduceSnapshotOptions, ProviderRow, PushArgs, PushResult, Receipt, ReceiptCardResult, ReceiptDeps, ReceiptEvidence, ReceiptExtras, RecoveryCardInput, RecoveryCardResult, RecoveryCardTrigger, RecoveryCardValue, RelayChain, RelayLedger, RelayLedgerRecord, RenderReceiptResult, RepoBaseline, RescueDiff, RescueSnapshot, RestoreDiffRow, RestoreResult, ResumeSkillSpec, ScopeFile, SessionControllerLike, SessionFacts, ShareCardInput, ShareManifest, SharePackage, StallCard, StallOptions, StallResult, StallWarning, StoreEntriesRead, SyncConfig, SyncOutcome, SyncStatus, TakeoverMode, TakeoverOutcome, TakeoverState, TakeoverSwitches, TeamWorkerState, TeamWorkerStatus, TimingResult, ToDshResult, Trust, UnjoinedRow, V3AppendResult, V3LoadDevicesResult, V3LoadReceiptsResult, V3LoadTeamResult, VerifyFacts, ZombieEntry };
 //# sourceMappingURL=index.d.ts.map

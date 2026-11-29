@@ -1,0 +1,51 @@
+{
+  "goal": "示例目标：把 demo 模块的回归测试修绿。",
+  "files": "src/demo/widget.ts\nsrc/demo/widget.spec.ts",
+  "done": "已定位示例失败用例：demo 时间戳边界。",
+  "remaining": "重跑 demo 套件并核对示例快照。",
+  "stopped": "停在示例快照核对前，等待样例数据确认。",
+  "warnings": "示例警告：本卡数据仅用于协议样例，全部虚构。",
+  "extras": {
+    "demoMarker": "handoff-conformance",
+    "flags": {
+      "urgent": false,
+      "retries": 2
+    },
+    "handoffCard": {
+      "version": "1.0",
+      "id": "demo-card-full-001",
+      "createdAt": "2026-01-01T00:00:00.000Z",
+      "source": {
+        "harness": "dsh",
+        "sessionId": "demo-session-a1",
+        "machine": "demo-machine-01"
+      },
+      "anchors": [
+        {
+          "kind": "file",
+          "ref": "src/demo/widget.ts",
+          "note": "示例改动点"
+        },
+        {
+          "kind": "commit",
+          "ref": "demo-commit-00000001",
+          "note": "示例提交（虚构哈希占位）"
+        },
+        {
+          "kind": "event",
+          "ref": "demo-event-2026-01-01",
+          "note": "示例事件"
+        }
+      ],
+      "payload": {
+        "axis": "demo",
+        "tenant": "demo-team"
+      },
+      "signature": {
+        "algorithm": "sha256",
+        "value": "abababababababababababababababababababababababababababababababab",
+        "signedAt": "2026-01-01T00:05:00.000Z"
+      }
+    }
+  }
+}

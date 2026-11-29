@@ -382,14 +382,14 @@ test('SendCard：无 sessionId 复制降级不发请求；有 sessionId 一键 P
   const nav = globalThis.navigator as unknown as { clipboard?: { writeText: (s: string) => Promise<void> } }
   if (nav.clipboard !== undefined) nav.clipboard.writeText = async (s: string) => { copied.push(s) }
   // 复制降级路径（老宿主座位不带 sessionId）
-  await render(createElement(client.SendCard, { t, lang: 'zh' as const, onError: () => {}, onNotice: () => {} }))
+  await render(createElement(client.SendCard, { t, lang: 'zh' as const, onNotice: () => {} }))
   resetCalls()
   await clickButton('交接出去')
   await flush()
   assert.ok(copied.some((s) => s.startsWith('/handoff')), '无 sessionId 应复制寄存指令')
   assert.ok(!calls.some((c) => c.url.startsWith('/dsh-takeover/send')), '无 sessionId 不应发请求')
   // 一键路径（key 换新实例：前一步「已复制」状态不复位）
-  await render(createElement(client.SendCard, { key: 'b', t, lang: 'zh' as const, sessionId: 'sess-cur-9', onError: () => {}, onNotice: () => {} }))
+  await render(createElement(client.SendCard, { key: 'b', t, lang: 'zh' as const, sessionId: 'sess-cur-9', onNotice: () => {} }))
   resetCalls()
   await clickButton('交接出去')
   await flush()
@@ -473,7 +473,7 @@ test('ProviderMatrix：状态 pill 分类——绿支持 / 假 0 哨兵黄待确
   assert.equal(pill(4), '不可用'); assert.ok(pillCls(4).includes('tk-pill-warn')); assert.ok(idle(4))
 })
 
-test('WorkspaceBody：`/` 与 Ctrl/⌘+K 聚焦过滤框（DESIGN.md §5）；输入态下 `/` 放行；其他视图下先切回收件箱', async () => {
+test('WorkspaceBody：`/` 聚焦过滤框（DESIGN.md §5），Ctrl/⌘+K 开命令面板（0.27 功能9）；输入态下 `/` 放行；其他视图下 `/` 先切回收件箱', async () => {
   await render(createElement(client.WorkspaceBody, { t, locale: undefined, navigate, chrome: false }))
   await waitText('待取件 3')
   const filter = container.querySelector('input[type="search"]') as HTMLInputElement | null
@@ -489,11 +489,20 @@ test('WorkspaceBody：`/` 与 Ctrl/⌘+K 聚焦过滤框（DESIGN.md §5）；�
   // 输入态：在过滤框里再按 `/` 照常输入（不截断）
   await act(async () => { passed = fireKey(filter, '/') })
   assert.equal(passed, true, '输入态 `/` 不许截断')
-  // Ctrl+K 不分焦点一律聚焦过滤框
+  // Ctrl+K 不分焦点一律生效并截断——0.27 功能9 起开命令面板（焦点入面板过滤框）
   await act(async () => { navInbox!.focus() })
   await act(async () => { passed = fireKey(navInbox, 'k', { ctrlKey: true }) })
   assert.equal(passed, false, 'Ctrl+K 应被截断')
-  assert.equal(active(), filter, 'Ctrl+K 后焦点应落在过滤框')
+  const paletteInput = container.querySelector('.tk-palette-input') as HTMLInputElement | null
+  assert.ok(container.querySelector('[data-bt-palette]') !== null, 'Ctrl+K 应打开命令面板')
+  await flush() // 面板焦点经 setTimeout(0) 下一拍入框——先等一拍再断言
+  assert.equal(active(), paletteInput, 'Ctrl+K 后焦点应落在面板过滤框')
+  // Esc 关面板归还焦点，不残留
+  await act(async () => { passed = fireKey(paletteInput!, 'Escape') })
+  await flush()
+  console.error('DBG-B palette gone?', container.querySelector('[data-bt-palette]') === null, ' active className=', String((doc.activeElement as unknown as { className?: string })?.className), ' isNav?', active() === navInbox)
+  assert.ok(container.querySelector('[data-bt-palette]') === null, 'Esc 应关闭命令面板')
+  assert.equal(active(), navInbox, 'Esc 后焦点应归还导航项')
   // 其他视图下按 `/`：先切回收件箱再聚焦（display:none 的输入框 focus 会落空）
   const navBrowse = container.querySelector('[data-view="browse"]') as HTMLElement | null
   assert.ok(navBrowse)
@@ -611,13 +620,16 @@ test('WorkspaceBody：有 sessionId 座位才出「🛟 救生艇」——点击
   delete stubPlan['/dsh-takeover/lifeboat']
 })
 
-test('WorkspaceBody：救生艇失败走错误横幅（不吞错）；无 sessionId 座位整钮不渲染', async () => {
+test('WorkspaceBody：救生艇失败走统一回执横幅（失败红，不吞错）；无 sessionId 座位整钮不渲染', async () => {
   stubPlan['/dsh-takeover/lifeboat'] = { body: { ok: false, error: '会话 sess-gone 不在场（宿主会话服务未挂载或会话已关闭）——救生艇需要活的会话事件流' } }
   await render(createElement(client.WorkspaceBody, { t, locale: undefined, navigate, chrome: false, sessionId: 'sess-gone' }))
   await waitText('待取件 3')
   await clickButton('🛟 救生艇')
   await waitText('救生艇需要活的会话事件流')
-  assert.ok(has('bt-banner-err') || container.querySelector('.bt-banner-err') !== null, '失败应进错误横幅')
+  // 0.27 功能13：操作失败回执统一横幅——失败红且带 role=status（与旧错误横幅区分的断言锚点）
+  const redReceipt = container.querySelector('.bt-banner-err[role="status"]')
+  assert.ok(redReceipt !== null, '失败应进统一回执横幅（bt-banner-err + role=status）')
+  assert.ok((redReceipt.textContent ?? '').includes('救生艇需要活的会话事件流'), '失败横幅应带原始错误上下文')
   delete stubPlan['/dsh-takeover/lifeboat']
   // 无座位（老宿主/无 sessionId props）：整钮不渲染——救生艇要的就是「当前会话」，没有座位即没有语义
   await render(createElement(client.WorkspaceBody, { t, locale: undefined, navigate, chrome: false }))

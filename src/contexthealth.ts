@@ -482,6 +482,21 @@ function probeProjection(session: Record<string, unknown>, tokenMeter: unknown):
 }
 
 /**
+ * 会话事件流只读视图（0.3-F3 救生艇 2.0 接线追加导出）：与 probeContexthealth
+ * 同一条四路径降级链（probeEvents）读事件，供恢复卡接线层把同一份事件喂给
+ * lifeboat2.detectCrashSignals——不再各写一套探测。只读不写、绝不 throw：
+ * 会话缺席/非对象/全链不可读一律回空数组（跳过细节在探针报告 basis 里，此处不重复）。
+ */
+export function sessionEventsOf(session: unknown): unknown[] {
+  try {
+    if (!isObj(session)) return []
+    return probeEvents(session).events
+  } catch {
+    return []
+  }
+}
+
+/**
  * 探测会话上下文健康并给出预警态（纯函数，绝不 throw）。
  * 任何意外的探测异常都在顶层兜底成 unknown——fail-open，绝不拦调用方。
  *

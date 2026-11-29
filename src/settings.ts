@@ -17,6 +17,7 @@ import { FOREIGN_PROVIDERS, PROVIDER_TO_ADAPTER, type ForeignProvider, type Fore
 import { syncStatusOf, type SyncStatus } from './sync.ts'
 import { listBackups, type AutoUpgradeSnapshotValue, type BackupRow } from './envbackup.ts'
 import type { ContexthealthReport } from './contexthealth.ts'
+import type { RecoveryCardValue } from './recovery-card.ts'
 import { listPins, type InboxSearchResult } from './inboxtriage.ts'
 import { scanStore, type DoctorReport } from './sessiondoctor.ts'
 import { readMachineName } from './directed.ts'
@@ -232,6 +233,14 @@ export interface TakeoverState {
   /** 0.27 支柱①功能2：机器可校验锚点（按卡 id 索引）。**同 ledger 按需展开**——
     * GET state 带 ?anchor=1 时由路由层并入；无参请求响应零变化。 */
   anchors?: Record<string, HandoffAnchor>
+  /** 0.3 旗舰3 救生艇 2.0 接线：可操作恢复卡（预警态或取件核验异常时按需产出）。
+    * **buildState 不算恢复卡**（组装保持纯读盘）——GET state 带 ?recovery=1 时由路由层
+    * buildRecoveryCard 并入本字段（contextHealth / ledger 同款「无参请求响应零变化」扩展）：
+    * 触发闸闭集 = contextHealth level ∈ {warn, critical} 或 lifecycle 取件核验异常
+    * （drift_mismatch / git_unavailable / sig_tampered）；未触发 / 组装降级 = 字段缺席。
+    * 卡面含崩溃信号 / 规范快照（确定性 checksum）/ 可选校验和比对 / 四步恢复指引，
+    * 数据缺口显式 unknowns——不编信号、不编基线（lifeboat2 fail-open 纪律）。 */
+  recoveryCard?: RecoveryCardValue
 }
 
 /** 锚点按需展开的读侧辅助（只读 pending 卡 extras.anchor；坏卡/无锚点跳过，不抛）。

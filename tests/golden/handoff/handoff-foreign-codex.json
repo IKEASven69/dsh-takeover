@@ -1,0 +1,14 @@
+{
+  "thread": {
+    "id": "demo-thread-codex-5"
+  },
+  "rollout_id": 424242,
+  "machine": "demo-machine-05",
+  "created_at": "2026-01-04T12:00:00.000Z",
+  "task": "示例 Codex 交接：重构 demo 解析器。",
+  "changed_files": "src/demo/parser.ts",
+  "finalAnswer": "demo 重构完成。",
+  "next_steps": "示例：发布 demo 版本。",
+  "interrupted": "示例中断点：无。",
+  "errors": "示例错误：无。"
+}

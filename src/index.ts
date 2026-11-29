@@ -149,7 +149,7 @@ export { registerTakeoverRoutes, admitTakeover, sessionControllerOf, enqueueEnvB
 export type { SessionControllerLike, LiveSessionsLike, TakeoverMode, TakeoverOutcome } from './server.ts'
 export { scanMemorySources, pushMemoryCard, registerMemoryTool, renderMemory, MEMORY_SOURCES, MEMORY_STORES, readStoreEntries } from './memory.ts'
 export type { MemorySourceDef, MemorySourceRow, MemoryStoreDef, MemoryStoreEntry, StoreEntriesRead, MemoryPushArgs, MemoryPushResult } from './memory.ts'
-export { absorbCard, registerAbsorbTool, renderAbsorb, parseSuggestedEntries, ABSORB_TARGETS, ABSORB_TOTAL_MAX } from './absorb.ts'
+export { absorbCard, registerAbsorbTool, renderAbsorb, parseSuggestedEntries, driftAuditOf, ABSORB_TARGETS, ABSORB_TOTAL_MAX } from './absorb.ts'
 export type { AbsorbArgs, AbsorbDeps, AbsorbResult, AbsorbEntry, AbsorbTargetDef } from './absorb.ts'
 export { planInject, applyInject, renderInjectPlan, INJECT_TARGETS } from './configinject.ts'
 export type { InjectArgs, InjectDeps, InjectTargetDef, InjectPlan, InjectPlanItem, InjectPlanResult, InjectResult } from './configinject.ts'
@@ -270,8 +270,13 @@ export {
   captureRescueSnapshot, diffRescueSnapshots, buildRecoveryPlan, verifyChecksum, detectCrashSignals,
 } from './lifeboat2.ts'
 export type { RescueSnapshot, RescueDiff } from './lifeboat2.ts'
+// 0.3 旗舰3 救生艇 2.0 接线：可操作恢复卡组合层（预警链 → lifeboat2 数据面；server state/decision 展开位消费）
 export {
-  TRUSTS, snapshotMemory, auditDrift, filterInjectable, renderDriftReport,
+  buildRecoveryCard, PICKUP_ANOMALY_REASONS,
+} from './recovery-card.ts'
+export type { RecoveryCardValue, RecoveryCardTrigger, RecoveryCardInput, RecoveryCardResult } from './recovery-card.ts'
+export {
+  TRUSTS, snapshotMemory, auditDrift, filterInjectable, renderDriftReport, memoryEntriesFromLines,
 } from './memory-drift.ts'
 export type {
   Trust, MemoryEntry, MemorySnapshot, DriftReport, DriftHint,
@@ -294,5 +299,5 @@ export type {
 } from './v3-store.ts'
 // 0.3 UI 渲染层（纯函数 HTML，零依赖；用于决策条/团队面板/设备签收面/漂移摘要）
 export {
-  escHtml, renderDecisionStrip, renderTeamPanel, renderDeviceConsole, renderDriftBlock, renderV3Console,
+  escHtml, renderDecisionStrip, renderTeamPanel, renderDeviceConsole, renderDriftBlock, renderV3Console, recoveryCardView,
 } from './v3-view.ts'

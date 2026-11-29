@@ -39,16 +39,21 @@ dsh plugin --profile web add github:IKEASven69/dsh-takeover
 | 接管别家会话 | `/resume-claude`（或自然语言："把 Claude Code 最新的会话接过来"） | 只读拉取 → 六段交接卡注入当前轮 → 模型接着干 |
 | 交接当前会话 | `/handoff` | 当前会话蒸馏成协议卡寄存进共享收件箱，未提交改动自动附补丁 |
 | 开局取件 | `/inbox` | 列出待取件 → 挑一张核验签收 → 上下文注入继续干 |
-| 浏览了再接 | 点输入框工具行的「接力」按钮 | 浮出工作台：二十三家最近会话浏览（「运行中」筛选按接管存活证据判，原生侧不可知如实标注）、一键接管（接管前先出五项预检判定卡：可直接接管 / 带伤接管列伤 / 建议放弃）/ 交接出去、记忆快照；收件箱置顶 / 含正文检索 / 弃置恢复 / 点名卡「点名给我」分组，另有上下文余量预警、总线只读体检（会话医生）、接力总账与宿主升级自动保险快照 |
-| 记忆一起交接 | 工作台 → 记忆快照 → 勾选打包 | CLAUDE.md / AGENTS.md 等打包成卡，取件方按卡吸收进自己的记忆文件 |
+| 浏览了再接 | 点输入框工具行的「接力」按钮 | 浮出工作台：二十三家最近会话浏览（「运行中」筛选按接管存活证据判，原生侧不可知如实标注）、一键接管（接管前先出五项预检判定卡：可直接接管 / 带伤接管列伤 / 建议放弃）/ 交接出去、记忆快照；收件箱置顶 / 含正文检索 / 弃置恢复 / 点名卡「点名给我」分组，另有上下文余量预警（输入框旁常驻占用环 + 预警时给「继续背 vs 现在交接」决策依据与可操作恢复卡）、总线只读体检（会话医生）、接力总账与宿主升级自动保险快照；`Ctrl/⌘+K` 命令面板直达视图切换 / 一键接管 / 导出 / 设置，G 和弦与 J/K/Enter 键盘流、`?` 速查表随工作台 |
+| 回话给交接对面 | `handoff_inbox`（action=reply） | 人工回应经宿主会话控制器投回卡源会话；目标会话被手动停止时拒投（用户 stop 优先），状态读不出一律不投 |
+| 寄存前先预演 / 寄错了想撤 | `handoff_push`（`dry` / `undo`） | dry 零落盘列出「本来会写什么」逐文件预告（将新建 / 将覆盖 / 将相同，覆盖行明示覆盖掉什么）；undo 两步确认回滚该次寄存写入收件箱的全部随卡文件 |
+| 换种方式续接 | `handoff_inbox`（action=clear-continue / continue-new） | 原地清空续接：先落快照回退锚点卡再按卡重置工作集（confirm 两步强制、不可逆明示）；新会话续接：为这张卡建干净新会话并投递取件指令 |
+| 记忆一起交接 | 工作台 → 记忆快照 → 勾选打包 | CLAUDE.md / AGENTS.md 等打包成卡，取件方按卡吸收进自己的记忆文件；吸收后自动出记忆漂移审计（新增/丢失/过时/矛盾/降级 diff 清单随回执带出） |
 
 ## 它怎么工作（60 秒）
 
 **文件系统即总线。** `~/.handoff/pending/` 一个卡片一个 `.md`：写入即投递，取件即移入 `archived/`（滚动保留 50 份；消费即弃，二次取件报错）。
 
-**卡片 = Markdown + YAML frontmatter + 六段正文**（目标 / 涉及文件 / 做到哪 / 还差什么 / 停在哪 / 读者警告），带四态证据账本（CURRENT_OBSERVED / HISTORY_REPORTED / MISMATCH / UNAVAILABLE）——历史陈述不冒充当下事实；git 仓库的未提交改动自动随卡附补丁（≤512KB 拒带不截断）。
+**卡片 = Markdown + YAML frontmatter + 六段正文**（目标 / 涉及文件 / 做到哪 / 还差什么 / 停在哪 / 读者警告），带四态证据账本（CURRENT_OBSERVED / HISTORY_REPORTED / MISMATCH / UNAVAILABLE）——历史陈述不冒充当下事实；git 仓库的未提交改动自动随卡附补丁（≤512KB 拒带不截断）。卡面协议只加字段不改语义，语义字段一律走 extras 随卡旅行：可选的信任与时效（trust / validUntil / evidence）、跨 agent 通信元数据（returnTo / accepts / returns / priority / timeout）、浏览器现场（登录门站点与置信度；cookie/凭据形态键一律剥离且值不回显）、记忆治理签收策略（contributor / consumer / reviewBeforeInject / memoryVersion / sources）——字段缺席即旧卡，零破坏。
 
 **信任长在文件里。** 首次寄存自动生成总线密钥，卡片带机器签名；取件侧三态裁决 `ok / tampered / no-key`，篡改可检出、跨信任域不误报。
+
+**失败说得清，操作有回执。** 每条失败路径带稳定原因码（闭集 35 码）并配 zh/en 人话文案，原始 code 随文案括注可对账；面板操作回执统一一处三色横幅（成功绿 / 失败红 / 待确认黄，8 秒自动消失）。寄存前可 dry 预演「本来会写什么」（零落盘），寄存后可 undo 撤销（两步确认，回滚该次写入的全部随卡文件并落 undo 台账）。
 
 **读取零写入；写回仅记忆/配置且两步确认、原物可回滚。** 拉取与取件对外部 agent 的会话库零写入、不回放历史工具调用，原文不进卡片、卡里只有指针。写回只有两个显式动作：`handoff_absorb`（已取件的记忆卡落进目标记忆文件——confirm 两步、按条目去重、写前快照）与 `handoff_env inject`（备份包内 MCP/skills 合并进目标配置——confirm 两步、只新增不覆盖、checkpoint 可回滚）；gemini 的 skills 写回走用户级主名 `~/.gemini/skills/`（上游 Storage.getUserSkillsDir；别名 `~/.agents/skills` 为发现侧兼容、后加载同名优先，写回走主名避免歧义），项目级 `.gemini/skills/` 不做；外部会话存储永不写（威胁模型 T8 硬线），hooks/权限/插件登记语义不等价、明确不做。
 
@@ -82,12 +87,12 @@ dsh plugin --profile web add github:IKEASven69/dsh-takeover
 | 工具 | 说明 |
 |---|---|
 | `foreign_session_read` | 只读拉取二十三家会话。`action=list` 列候选（标题/时间/轮数）；`action=show` 按引用（空/latest/id/前缀/路径/标题关键词，歧义返回候选不猜）返回结构化摘要：标题、轮数、首条请求、尾部进展、涉及文件 top15、六段卡素材。原文仅在显式传 `limit` 时分页给出；探测/解析失败返回 `{ ok: false, error }` 不抛 |
-| `handoff_push` | 当前会话寄存为协议卡。六段文本可选传入，留空段从会话事件流确定性兜底（不调 LLM）；未提交改动自动附补丁；返回 `{ ok, id, path, coverage, patch? }` |
-| `handoff_inbox` | `action=list` 列待取件；`action=load` 取件（消费即弃，附签名与 git 核验的 MISMATCH / UNAVAILABLE 警告）；`action=search` 检索待取件（`includeBody:true` 加读卡全文并给命中行摘要）；`action=pin` / `unpin` 置顶开关（本机视图，卡被取件/弃置后自动失效）；`action=restore` 弃置恢复（archived 整卡搬回 pending 重新可取件，pending 已有同名文件时拒绝覆盖） |
+| `handoff_push` | 当前会话寄存为协议卡。六段文本可选传入，留空段从会话事件流确定性兜底（不调 LLM）；未提交改动自动附补丁；返回 `{ ok, id, path, coverage, patch? }`。`dry: true` 预演（与真实寄存同管线同闸、零落盘，逐文件三态预告将新建/将覆盖/将相同）；`undo` + `undoConfirm` 撤销（两步强制回滚该次寄存写入 pending/ 的全部随卡文件，undo 台账留痕） |
+| `handoff_inbox` | `action=list` 列待取件；`action=load` 取件（消费即弃，附签名与 git 核验的 MISMATCH / UNAVAILABLE 警告）；`action=show` 只读看卡（不消费不搬盘，附机器锚点；`withContext: N` 显式授权按卡内指针回读源会话尾部 N 条原文，单次上限 50——原文永不进卡）；`action=search` 检索待取件（`includeBody:true` 加读卡全文并给命中行摘要）；`action=pin` / `unpin` 置顶开关（本机视图，卡被取件/弃置后自动失效）；`action=restore` 弃置恢复（archived 整卡搬回 pending 重新可取件，pending 已有同名文件时拒绝覆盖）；`action=reply` 回灌（人工回应经宿主会话控制器投回卡源会话，fail-closed：目标被手动停止拒投、状态读不出不投）；`action=clear-continue` 原地清空续接（confirm 两步、先落快照回退锚点卡）；`action=continue-new` 新会话续接（建干净新会话并投递取件指令）；`action=v3-receipts` / `v3-team` / `v3-devices` 只读台账视图（交付回执审计 / 团队 worker 状态 / 跨设备签收面） |
 | `handoff_sync` | 换机同步：`action=setup` 启用（git 仓库地址，凭据走系统 git 不入插件）；`action=now` 拉推一步到位；`push`/`pull`/`status` 单向与只读。已消费的卡经 archived tombstone 不在另一台机器重放 |
 | `handoff_env` | 环境备份/恢复：全家桶（设置/插件登记/会话库/用户 skills/工作区登记/.mcp.json）打包成单个 AES-256-GCM 加密文件随同步跨机；`dry` 预演三态 diff → `apply`（confirm 确认，被覆盖原物自动 checkpoint）→ `rollback` 可逆；`inject` 配置写回（显式授权动作）：备份包内 .mcp.json（MCP servers）与 .agents/skills 条目合并进目标 harness 配置（confirm 两步逐条确认、只新增不覆盖、checkpoint 可回滚；hooks/权限/插件登记语义不等价明确不做） |
 | `handoff_memory` | 记忆快照。`action=scan` 只读列各 agent 记忆文件（含大小/预览）；`action=push` 勾选打包成卡寄存，取件方按「建议加载」吸收 |
-| `handoff_absorb` | 记忆写回（显式授权动作）：把已取件的 memory 轴记忆卡条目写进目标 harness 的记忆文件（CLAUDE.md / AGENTS.md / .cursorrules 族闭集）。confirm 两步强制（先 load 看卡再落盘，缺省拒绝并回显计划）、追加前按条目 sha 去重（已有内容不重写）、写前原物快照进 archived/absorb-backup/ 可回滚；外部会话存储永不写 |
+| `handoff_absorb` | 记忆写回（显式授权动作）：把已取件的 memory 轴记忆卡条目写进目标 harness 的记忆文件（CLAUDE.md / AGENTS.md / .cursorrules 族闭集）。confirm 两步强制（先 load 看卡再落盘，缺省拒绝并回显计划）、追加前按条目 sha 去重（已有内容不重写）、写前原物快照进 archived/absorb-backup/ 可回滚；信任字段在卡时只落 trust=verified 条目（其余逐条拒绝并给原因）；外部会话存储永不写。吸收落盘后自动出记忆漂移审计——卡内「建议加载」快照 vs 吸收后目标文件的「新增/丢失/过时/矛盾/降级」diff 清单随回执带出（行式记忆无条目级信任/时效元数据，矛盾/过时/降级如实为空；审计失败不拦吸收） |
 
 **slash 命令（用户敲，agent 按指引执行）**
 
@@ -132,6 +137,8 @@ AI 编码的「延续上下文」需求由三层各管一段：spec 工具（spe
 
 同类机制的一句话区分：**他们做「转换后换一家 CLI 原生续跑」「环境配置备份」「导航搜索」「运行时编排」或「任务状态搬运」，我们做 harness 内接管 + 换机上下文同步（卡与备份随你的 git 仓库走，交接语义与账本不换人）。**
 
+对外钉死的四件套差异——**跨 agent 交接卡**（`handoff: 1` 开放协议六段卡）、**消费即弃收件箱**（取件即归档、跨机不重放）、**证据账本四态**（历史陈述不冒充当下事实）、**安全闸族**（密钥闸 / 空壳闸 / 回环闸 / 机器签名）：截至 2026-11-27 按公开仓库逐项核对过三路同类，未见同时具备这四件的产品。两处常见撞轴正面回答：**cloudroom Director** 做的是产品内的定时唤醒，我们交付的是跨 agent 卡闭环 + 安全闸；**deja-vu** 做的是检索 + 索引 + 跨家命令（含投递即代跑的 `--exec` 形态，本插件不做），我们交付的是结构化交接单据与证据账本。
+
 ## 协议采用
 
 `handoff: 1` 是开放协议：六段 Markdown 卡 + YAML frontmatter + `~/.handoff` 共享目录，任何工具可实现、可审计、可互操作（开放协议的资格由独立第二实现背书，见[质量与证据](#质量与证据)）。已互通：[dsh-chat-import](https://github.com/Nwflower/dsh-chat-import)（INTERCHANGE v1 双向转换互验）。你的工具若读写同一目录或卡片格式，欢迎开 issue 登记互通。
@@ -140,7 +147,7 @@ AI 编码的「延续上下文」需求由三层各管一段：spec 工具（spe
 
 ## 权限范围
 
-写 `~/.handoff/`（`HANDOFF_HOME` 可覆盖）、读 git 状态、只读二十三家 agent 的本地会话库（zcode 与 cursor 走 sqlite readonly，随开随关；`HANDOFF_ROOT_<家>` 可覆盖各家根路径）与 `~/.handoff/exports/<provider>/` 下用户自行放入的导出会话文件（见[跨机器 / 云端](#跨机器--云端)）。cursor 只导入支持的 transcript / store 记录，grok 只读可见 updates.jsonl 流（永不读 chat_history.jsonl 原始模型上下文），gemini 只读本地 chats/ 会话文件；本期（0.25）扩容的 jsonl 族四家：kimi 只读 wire.jsonl 事件流（state.json / session_index 只取元数据），codebuddy / qoder 只读主会话 JSONL（子代理 transcript 不读），kiro 只读 sessions/cli 的 <uuid>.jsonl（伴生 .json / .history 不读）；0.25 扩容的 sqlite/文件族六家：copilot / devin / mimo 只读各家的明文 SQLite（node:sqlite readonly 随开随关，列名探测自适应、探测不中如实报降级；mimo 的应用目录名未完全核实，候选扫描全不命中时该家不可用并如实标注），aider 只读项目根的 .aider.chat.history.md / .aider.input.history（半结构化 markdown，解析尽力而为并以 note 标注），cline 只读 VS Code 变体 globalStorage 的 api_conversation_history.json（ui_messages.json 不读），continue 只读 ~/.continue/sessions 的索引与会话文件；适配器收尾四家：qwen 只读 ~/.qwen 的双布局会话记录（tmp/ 的 Gemini 族与 projects/ 的 ChatRecord，QWEN.md 记忆文件不在会话轴），antigravity 只读 brain 目录的 transcript.jsonl（conversation_summaries.db 只作工作目录索引），openclaw 只读各 agent 的 openclaw-agent.sqlite 与旧版 sessions/ JSONL（zstd 压缩事件行在缺 zstd 支持的 Node 上跳过并如实降级），goose 的数据目录按上游源码推导的候选路径探测（全不命中时该家不可用并诚实标注「未实机核实，待社区确认」，HANDOFF_ROOT_GOOSE 可直指）。0.2.0 起两个显式例外：①`handoff_sync` 经系统 git 与**你显式配置**的仓库通信（插件进程内不构造网络连接，零存储凭据）；②`handoff_env` 备份/恢复读写全家桶配置路径——恢复必须先 dry 预演再 confirm 落盘，被覆盖原物自动 checkpoint 可回滚，凭据类文件只存在于加密包内（详见 THREAT-MODEL T6/T7）。0.25.0 起写回最小闭环是第三个显式例外（详见 THREAT-MODEL T8）：`handoff_absorb` 与 `handoff_env inject` 两个**显式授权动作**可写回记忆/配置——confirm 两步确认、写前原物快照可回滚、目标闭集注册表无自由路径入参，**外部 harness 的会话存储永不写**。不复活外部进程，不回放历史工具调用，原文不进卡片。
+写 `~/.handoff/`（`HANDOFF_HOME` 可覆盖）、读 git 状态、只读二十三家 agent 的本地会话库（zcode 与 cursor 走 sqlite readonly，随开随关；`HANDOFF_ROOT_<家>` 可覆盖各家根路径）与 `~/.handoff/exports/<provider>/` 下用户自行放入的导出会话文件（见[跨机器 / 云端](#跨机器--云端)）。cursor 只导入支持的 transcript / store 记录，grok 只读可见 updates.jsonl 流（永不读 chat_history.jsonl 原始模型上下文），gemini 只读本地 chats/ 会话文件；本期（0.25）扩容的 jsonl 族四家：kimi 只读 wire.jsonl 事件流（state.json / session_index 只取元数据），codebuddy / qoder 只读主会话 JSONL（子代理 transcript 不读），kiro 只读 sessions/cli 的 <uuid>.jsonl（伴生 .json / .history 不读）；0.25 扩容的 sqlite/文件族六家：copilot / devin / mimo 只读各家的明文 SQLite（node:sqlite readonly 随开随关，列名探测自适应、探测不中如实报降级；mimo 的应用目录名未完全核实，候选扫描全不命中时该家不可用并如实标注），aider 只读项目根的 .aider.chat.history.md / .aider.input.history（半结构化 markdown，解析尽力而为并以 note 标注），cline 只读 VS Code 变体 globalStorage 的 api_conversation_history.json（ui_messages.json 不读），continue 只读 ~/.continue/sessions 的索引与会话文件；适配器收尾四家：qwen 只读 ~/.qwen 的双布局会话记录（tmp/ 的 Gemini 族与 projects/ 的 ChatRecord，QWEN.md 记忆文件不在会话轴），antigravity 只读 brain 目录的 transcript.jsonl（conversation_summaries.db 只作工作目录索引），openclaw 只读各 agent 的 openclaw-agent.sqlite 与旧版 sessions/ JSONL（zstd 压缩事件行在缺 zstd 支持的 Node 上跳过并如实降级），goose 的数据目录按上游源码推导的候选路径探测（全不命中时该家不可用并诚实标注「未实机核实，待社区确认」，HANDOFF_ROOT_GOOSE 可直指）。0.2.0 起两个显式例外：①`handoff_sync` 经系统 git 与**你显式配置**的仓库通信（插件进程内不构造网络连接，零存储凭据）；②`handoff_env` 备份/恢复读写全家桶配置路径——恢复必须先 dry 预演再 confirm 落盘，被覆盖原物自动 checkpoint 可回滚，凭据类文件只存在于加密包内（详见 THREAT-MODEL T6/T7）。0.25.0 起写回最小闭环是第三个显式例外（详见 THREAT-MODEL T8）：`handoff_absorb` 与 `handoff_env inject` 两个**显式授权动作**可写回记忆/配置——confirm 两步确认、写前原物快照可回滚、目标闭集注册表无自由路径入参，**外部 harness 的会话存储永不写**。回灌（action=reply）与两条续接路径（clear-continue / continue-new）同样只经宿主会话控制器的 prompt RPC 投递，绝不直接写任何会话存储（目标会话状态读不出不投、用户手动停止优先，显式 confirm 才可打断）；签收状态机（GET v3/ack）与团队/跨设备视图（GET v3/team、GET v3/devices）为纯只读端点。不复活外部进程，不回放历史工具调用，原文不进卡片。
 
 ## 开发
 

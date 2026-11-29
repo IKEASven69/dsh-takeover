@@ -9,11 +9,13 @@
  * - candidate：候选，只提示不注入；verified：已核实，可注入；
  * - disputed：有争议（禁止盲信）；superseded：已被取代。
  *
- * 纪律：纯函数、零依赖、不新增工具名、不碰文件系统/时钟（时间一律由 nowMs 注入）；
+ * 纪律：纯函数、零 npm 依赖（0.3-F4 接线追加 node:crypto 的 sha256 作行键）、
+ * 不新增工具名、不碰文件系统/时钟（时间一律由 nowMs 注入）；
  * 所有入口 fail-open——任何非法输入返回 { ok: false, error }，绝不向外抛异常；
  * 字符串字段消毒（控制字符剥离 + 空白折叠 + 长度封顶），trust / format 闭集校验。
  * @module dsh-takeover/memory-drift
  */
+import { createHash } from 'node:crypto'
 
 // --------------------------------------------------------------------------- 闭集 / 上限
 
@@ -367,6 +369,32 @@ export function filterInjectable(entries: unknown, nowMs: unknown): FilterResult
   } catch (e) {
     return { ok: false, error: errorText(e) }
   }
+}
+
+/**
+ * 行式记忆文本 → 审计条目（0.3-F4 接线追加）：每个非空 trim 行 = 一条记忆条目。
+ * key = 行内容 sha256（与 absorb 写回去重哈希同口径——同键 ⟺ 同行，前后比对逐行精确）；
+ * trust 恒 'candidate'：行式记忆文件不带条目级信任元数据，一律按「未核实」计——
+ * 不冒充 verified，也绝不因此编造矛盾/降级（矛盾/过时/降级类别在此口径下如实为空，
+ * 由 auditDrift 的诚实空清单呈现）。evidence 空数组、source 'unknown'；
+ * 条目数封顶 MAX_ENTRIES。非字符串输入 → 空数组（fail-open，绝不抛）。
+ */
+export function memoryEntriesFromLines(text: unknown): unknown[] {
+  if (typeof text !== 'string') return []
+  const out: unknown[] = []
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim()
+    if (line === '') continue
+    out.push({
+      key: createHash('sha256').update(line, 'utf-8').digest('hex'),
+      content: line,
+      trust: 'candidate',
+      evidence: [],
+      source: 'unknown',
+    })
+    if (out.length >= MAX_ENTRIES) break
+  }
+  return out
 }
 
 /** 人可读报告：markdown（分节清单 + 元信息）或 json（结构化审计结果原样序列化） */

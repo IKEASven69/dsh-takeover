@@ -9,6 +9,11 @@
  * 每项 { id, label, entriesFile?, guidance }，条目 JSONL（每行 {text, tags?}）在场就
  * 实际读条目（64KB 截断口径内）进「建议加载」段，不在场退回该 store 的指引文案；
  * 不再有任何 store 的代码特例（hippo 只是注册表里的一项）。
+ * 0.3-P1 签收策略生产端（PLAN §四 P1a/P1d；只加字段不改 handoff: 1 协议）：
+ * push 恒章 extras.governance（contributor=来源 agent 去重、memoryVersion=快照时刻、
+ * sources=来源路径、reviewBeforeInject 缺省 false——全派生自扫描事实，不虚构）；
+ * trust/validUntil/evidence/consumer 仅显式盖章时随卡（闭集外/解析不出的入参如实拒绝出卡，
+ * 出卡方未核验就不冒充 verified）。吸收侧策略闸在 src/absorb.ts evaluateAbsorbGate。
  * @module dsh-takeover/memory
  */
 
@@ -19,6 +24,7 @@ import { pushHandoff, type PushResult } from './tools.ts'
 import type { CardSections } from '@agent-handoff/core'
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { HANDOFF_LIMITS, TRUST_LEVELS } from './handoff-schema.ts'
 
 /** 记忆来源定义：路径确定、只读；project 级仅在给出 cwd 时扫描 */
 export interface MemorySourceDef {
@@ -300,13 +306,25 @@ export function memorySections(
   }
 }
 
-/** 记忆出卡参数（工作台路由与 handoff_memory 工具共用） */
+/** 记忆出卡参数（工作台路由与 handoff_memory 工具共用）。
+ * 0.3-P1 签收策略字段（全部可选，缺省 = 既有行为零破坏；工具入参面未接这些字段，
+ * 程序化调用方可显式盖章——只加字段不改协议）： */
 export interface MemoryPushArgs {
   /** 要带的来源键；缺省 = 全部存在的用户级来源 */
   keys?: string[]
   target?: string
   title?: string
   lang?: 'zh' | 'en'
+  /** 0.3-P1a 信任态（TRUST_LEVELS 闭集；缺省不盖章——出卡方未核验就不冒充 verified） */
+  trust?: string
+  /** 0.3-P1a 有效期（ISO8601 串；解析不出如实拒绝出卡——无效时效不冒充有效） */
+  validUntil?: string
+  /** 0.3-P1a 证据/出处清单（非字符串项过滤，条数/单条长度按 HANDOFF_LIMITS 封顶） */
+  evidence?: string[]
+  /** 0.3-P1d 预期消费方（缺省不限；absorb 闸按键/族匹配过滤） */
+  consumer?: string
+  /** 0.3-P1d 注入前须人工复核（缺省 false；true 时 absorb 拒绝机器直落） */
+  reviewBeforeInject?: boolean
 }
 
 export type MemoryPushResult =
@@ -329,6 +347,43 @@ export function pushMemoryCard(
     }
     const target = typeof args.target === 'string' && args.target.trim() !== '' ? args.target.trim() : 'any'
     const at = new Date().toISOString()
+    // 0.3-P1a 信任与时效入参当面验：闭集外 trust / 解析不出的 validUntil 如实拒绝出卡
+    // （盖章是声明不是猜测——无效值绝不冒充有效值落卡面）
+    let trust: string | undefined
+    if (args.trust !== undefined && String(args.trust).trim() !== '') {
+      const t = String(args.trust).trim()
+      if (!(TRUST_LEVELS as readonly string[]).includes(t)) {
+        return { ok: false, error: `trust=${t} 不在闭集（${TRUST_LEVELS.join('|')}）：出卡拒绝盖章——闭集外值不冒充任何信任态` }
+      }
+      trust = t
+    }
+    let validUntil: string | undefined
+    if (args.validUntil !== undefined && String(args.validUntil).trim() !== '') {
+      const v = String(args.validUntil).trim()
+      if (!Number.isFinite(Date.parse(v))) {
+        return { ok: false, error: `validUntil=${v} 不是可解析的时间（ISO8601）：出卡拒绝——无效时效不冒充有效` }
+      }
+      validUntil = v.slice(0, HANDOFF_LIMITS.validUntil)
+    }
+    const evidence = Array.isArray(args.evidence)
+      ? args.evidence
+        .filter((x): x is string => typeof x === 'string')
+        .map((x) => x.trim())
+        .filter((x) => x !== '')
+        .slice(0, HANDOFF_LIMITS.evidenceItems)
+        .map((x) => x.slice(0, HANDOFF_LIMITS.evidenceItem))
+      : undefined
+    // 0.3-P1d 签收策略字段（只加字段不建存储）：contributor/consumer 分离 + reviewBeforeInject +
+    // 版本（memoryVersion=快照时刻）+ 来源（sources=来源路径清单）——全部派生自本次扫描事实，不虚构
+    const governance: Record<string, unknown> = {
+      contributor: [...new Set(picks.map((r) => r.agent))].join(' / ').slice(0, HANDOFF_LIMITS.governanceString),
+      memoryVersion: at,
+      reviewBeforeInject: args.reviewBeforeInject === true,
+      sources: picks.map((r) => r.path).slice(0, HANDOFF_LIMITS.governanceSources),
+      ...(typeof args.consumer === 'string' && args.consumer.trim() !== ''
+        ? { consumer: args.consumer.trim().slice(0, HANDOFF_LIMITS.governanceString) }
+        : {}),
+    }
     const sections = memorySections(picks, { target, at })
     const title = typeof args.title === 'string' && args.title.trim() !== ''
       ? args.title.trim()
@@ -347,8 +402,17 @@ export function pushMemoryCard(
     }, {
       dir: deps?.dir,
       // 四轴 IR 立约：记忆卡是 memory 轴载荷，形态为 files（原文件正文随卡，
-      // 取件方原样吸收整份——蒸馏条目形态用 payload='distilled'，本工具不产）
-      extras: { axis: 'memory', payload: 'files' },
+      // 取件方原样吸收整份——蒸馏条目形态用 payload='distilled'，本工具不产）。
+      // 0.3-P1 签收策略字段随卡（governance 恒章、trust/validUntil/evidence 仅显式盖章时随卡）：
+      // 只加字段不改 handoff: 1 语义；absorb 闸对字段缺席的旧卡零破坏。
+      extras: {
+        axis: 'memory',
+        payload: 'files',
+        governance,
+        ...(trust !== undefined ? { trust } : {}),
+        ...(validUntil !== undefined ? { validUntil } : {}),
+        ...(evidence !== undefined && evidence.length > 0 ? { evidence } : {}),
+      },
     })
     if (!result.ok) return result
     return { ok: true, id: result.id, path: result.path, sources: picks.length }
@@ -367,12 +431,17 @@ export type MemoryToolResult =
 export function registerMemoryTool(ctx: Context): void {
   ctx.tools.register(defineTool({
     name: 'handoff_memory',
-    description: '记忆快照交接：action=scan 列本机各 agent 的记忆文件（~/.claude/CLAUDE.md、~/.codex/AGENTS.md、~/.zcode/AGENTS.md、项目级 AGENTS.md 等，只读、含大小/预览）；action=push 把勾选的记忆打包成一张 handoff: 1 交接卡寄存进共享收件箱（密钥闸与覆盖率纪律同会话卡），任何 agent 可取件吸收。返回 { ok, ... } 规范值。',
+    description: '记忆快照交接：action=scan 列本机各 agent 的记忆文件（~/.claude/CLAUDE.md、~/.codex/AGENTS.md、~/.zcode/AGENTS.md、项目级 AGENTS.md 等，只读、含大小/预览）；action=push 把勾选的记忆打包成一张 handoff: 1 交接卡寄存进共享收件箱（密钥闸与覆盖率纪律同会话卡），任何 agent 可取件吸收。0.3-P1：push 恒章签收策略 governance（contributor=来源 agent、memoryVersion=快照时刻、sources=来源路径、reviewBeforeInject 缺省 false）；可显式盖章 trust（candidate/verified/disputed/superseded——出卡方未核验就不要盖 verified，absorb 只落 verified）、validUntil（ISO8601）、evidence、consumer、reviewBeforeInject。返回 { ok, ... } 规范值。',
     parameters: {
       action: { type: 'string', required: true, enum: ['scan', 'push'], description: 'scan 列记忆文件清单；push 打包出卡' },
       keys: { type: 'json', description: 'push：要带的来源键数组（scan 返回的 key）；缺省带全部存在的' },
       target: { type: 'string', description: 'push：目标 agent（claude/codex/…/any，默认 any）' },
       cwd: { type: 'string', description: 'push/scan：项目目录（带项目级记忆文件；缺省只扫用户级）' },
+      trust: { type: 'string', enum: ['candidate', 'verified', 'disputed', 'superseded'], description: 'push（0.3-P1a）：信任态盖章；缺省不盖章（出卡方未核验就不冒充 verified——absorb 只落 verified）' },
+      validUntil: { type: 'string', description: 'push（0.3-P1a）：有效期 ISO8601（如 2026-12-31T00:00:00.000Z）；解析不出如实拒绝出卡' },
+      evidence: { type: 'json', description: 'push（0.3-P1a）：证据/出处字符串数组（≤32 条）' },
+      consumer: { type: 'string', description: 'push（0.3-P1d）：预期消费方（agent 名/目标键；缺省不限——absorb 闸按键/族匹配过滤）' },
+      reviewBeforeInject: { type: 'boolean', description: 'push（0.3-P1d）：true = 注入前须人工复核（absorb 拒绝机器直落）；缺省 false' },
     },
     output: {
       schema: {
@@ -389,7 +458,7 @@ export function registerMemoryTool(ctx: Context): void {
       },
       render: renderMemory,
     },
-    async execute(args: { action?: string; keys?: unknown; target?: string; cwd?: string }): Promise<MemoryToolResult> {
+    async execute(args: { action?: string; keys?: unknown; target?: string; cwd?: string; trust?: string; validUntil?: string; evidence?: unknown; consumer?: string; reviewBeforeInject?: boolean }): Promise<MemoryToolResult> {
       if (args.action === 'scan') {
         return { ok: true, action: 'scan', sources: scanMemorySources({ cwd: typeof args.cwd === 'string' ? args.cwd : undefined }) }
       }
@@ -397,6 +466,12 @@ export function registerMemoryTool(ctx: Context): void {
         const result = pushMemoryCard({
           keys: Array.isArray(args.keys) ? args.keys.map(String) : undefined,
           target: args.target,
+          // 0.3-P1 签收策略字段直通（可选，缺省零破坏）：
+          trust: args.trust,
+          validUntil: args.validUntil,
+          evidence: Array.isArray(args.evidence) ? args.evidence.filter((x): x is string => typeof x === 'string') : undefined,
+          consumer: args.consumer,
+          reviewBeforeInject: args.reviewBeforeInject === true ? true : undefined,
         }, { scan: () => scanMemorySources({ cwd: typeof args.cwd === 'string' ? args.cwd : undefined }) })
         if (result.ok) return { ok: true, action: 'push', id: result.id, path: result.path, sources: result.sources }
         return { ok: false, error: result.error }

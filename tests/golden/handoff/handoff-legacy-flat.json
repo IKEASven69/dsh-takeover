@@ -1,0 +1,14 @@
+{
+  "cardId": "demo-card-legacy-003",
+  "source": {
+    "harness_name": "dsh",
+    "session_id": "demo-session-c3",
+    "hostname": "demo-machine-03"
+  },
+  "goal": "老卡示例：六段平铺在顶层，无 version 字段。",
+  "files": "src/demo/legacy.ts",
+  "done": "示例已完成事项。",
+  "remaining": "示例待办事项。",
+  "stopped": "示例停止点。",
+  "warnings": "示例警告。"
+}

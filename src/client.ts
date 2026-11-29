@@ -15,7 +15,7 @@
  * @module dsh-takeover/client
  */
 
-import { Component, createElement, useEffect, useId, useRef, useState, useSyncExternalStore } from 'react'
+import { Component, createElement, useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from 'react'
 // 0.2.0：一方客户端插件直接收 cordis Context。
 import type { Context } from '@deepseek-ai/cordis'
 // Type-only: ctx.slots（SlotRegistry 服务）由 ui-renderer 的 cordis Context 合并提供。
@@ -29,7 +29,7 @@ import type { Translate } from '@deepseek-ai/dsh-client-ui-slots'
 import { BRAND_FULL_SVG, BRAND_MARKS, PROVIDER_LABEL } from './brand-icons.ts'
 import type { BrandMark } from './brand-icons.ts'
 import { RESUME_PROVIDERS } from './providers.ts'
-import { DICTS, NS, interpolate } from './locales.ts'
+import { DICTS, NS, failCodeText, interpolate } from './locales.ts'
 import {
   cardMarkdown,
   displayTitleOf,
@@ -45,6 +45,7 @@ import {
   pointedMachineOf,
 } from './inbox-view.ts'
 import type { PendingGroup, SeenStore } from './inbox-view.ts'
+import { recoveryCardView } from './v3-view.ts'
 import type { TakeoverState, PendingRow, ProviderRow } from './settings.ts'
 import type { MemorySourceRow } from './memory.ts'
 import {
@@ -331,11 +332,14 @@ const TK_TOKENS = {
   '--tk-ok': '#34d399',
   '--tk-warn': '#fbbf24',
   '--tk-err': '#fb7185',
-  // 状态 pill 底纹/描边（§4：ok/warn 两色底纹+描边）——tint 也只在这里定义一次
+  // 状态底纹/描边（§4 pill；0.27 功能13 回执横幅同源）——tint 只在这里定义一次，
+  // err 与 ok/warn 同法成对补齐（三色闭集各自的底纹/描边，横幅组件零裸色）
   '--tk-ok-soft': 'rgba(52,211,153,.1)',
   '--tk-ok-line': 'rgba(52,211,153,.3)',
   '--tk-warn-soft': 'rgba(251,191,36,.1)',
   '--tk-warn-line': 'rgba(251,191,36,.3)',
+  '--tk-err-soft': 'rgba(251,113,133,.1)',
+  '--tk-err-line': 'rgba(251,113,133,.3)',
   // 唯一投影：浮层本体（§6）
   '--tk-shadow': '0 24px 70px rgba(0,0,0,.5)',
 }
@@ -387,6 +391,12 @@ const CSS = `
   position: relative; transition: background var(--bt-dur) var(--bt-ease), color var(--bt-dur) var(--bt-ease); }
 .tk-navitem:hover { background: var(--tk-surface); color: var(--tk-text); }
 .tk-navitem:focus-visible { outline: 2px solid var(--tk-a); outline-offset: -2px; }
+/* 键盘语法提示（0.27 功能10）：导航轨项右侧 mono 键位（G 和弦），速查表在指南视图 */
+.tk-navkey { margin-left: auto; flex: none; font-size: 10px; font-family: ui-monospace, monospace;
+  color: var(--tk-dim); letter-spacing: .02em; }
+.tk-navitem[aria-pressed="true"] .tk-navkey { color: var(--tk-a-text); }
+/* 待取件卡选中环（J/K 光标）：outline 走 token——不新增投影（§6 投影闭集不破） */
+.bt-pending-cursor { outline: 2px solid var(--tk-a-line); outline-offset: -2px; }
 /* 壳层关闭钮：右上角悬浮（视图头动作让出右缘，见 .bt-bounded .tk-head） */
 .tk-close { position: absolute; top: 11px; right: 12px; z-index: 2; width: 26px; height: 26px;
   display: grid; place-items: center; border-radius: 8px; border: 1px solid var(--tk-line-2);
@@ -511,8 +521,44 @@ const CSS = `
 .bt-btn-confirm { background: var(--bt-err); border-color: transparent; color: #fff; }
 .bt-btn-confirm:not(:disabled):hover { color: #fff; transform: none; }
 .bt-banner { font-size: 12px; line-height: 1.6; border-radius: 10px; padding: 8px 12px; }
+/* 回执横幅三色闭集（0.27 功能13）：成功绿 / 待确认黄 / 失败红——状态三色唯一映射
+   （DESIGN §2），底纹与描边一律 --tk-* token，组件零裸色；带 1px 同色描边与 pill 同语法。
+   bt-banner-info 保留给非回执说明条（空态 / 检索失败等中性注记），不占三色闭集语义 */
+.bt-banner-ok { color: var(--tk-ok); background: var(--tk-ok-soft); border: 1px solid var(--tk-ok-line); }
+.bt-banner-warn { color: var(--tk-warn); background: var(--tk-warn-soft); border: 1px solid var(--tk-warn-line); }
+.bt-banner-err { color: var(--tk-err); background: var(--tk-err-soft); border: 1px solid var(--tk-err-line); }
 .bt-banner-info { color: var(--bt-mut); background: rgba(127,127,127,.08); }
-.bt-banner-err { color: var(--bt-err); background: rgba(211,47,47,.08); }
+/* 带伤接管门（0.3 样式修正）：中性 surface + 左侧黄色强调条——警示色只点标题与严重度，
+   明细用中性文本色，避免整块黄底黄字淹没重点（截图审查：此前整块琥珀色可读性差） */
+.bt-preflight-gate { background: var(--tk-surface); color: var(--tk-text); border: 1px solid var(--tk-line-2);
+  border-left: 3px solid var(--tk-warn); border-radius: 10px; padding: 10px 12px; }
+.bt-preflight-title { color: var(--tk-warn); font-weight: 600; }
+.bt-preflight-basis { color: var(--tk-mut); }
+.bt-preflight-group { margin-top: 6px; }
+.bt-preflight-group-h { color: var(--tk-mut); font-size: 11px; text-transform: uppercase; letter-spacing: .04em;
+  border-bottom: 1px solid var(--tk-line-2); padding-bottom: 3px; margin-bottom: 3px; }
+.bt-preflight-line { display: flex; gap: 6px; min-width: 0; color: var(--tk-text); line-height: 1.5; }
+.bt-preflight-dot { flex: 0 0 auto; width: 6px; height: 6px; border-radius: 50%; margin-top: 5px; background: var(--tk-warn); }
+.bt-preflight-dot-sev { background: var(--tk-err); }
+/* 命令面板（0.27 功能9）：Ctrl/⌘+K 前门——fixed 居中浮在当前视图上（浮层态 z 高于壳内容，
+   低于 chip 唤出层），底纹描边文字一律 --tk-* token，选中态同导航轨 a-soft 语法 */
+.tk-palette-mask { position: fixed; inset: 0; z-index: 9999; background: var(--tk-mask, rgba(0,0,0,.32)); }
+.tk-palette { position: fixed; top: 14%; left: 50%; transform: translateX(-50%); width: min(520px, 92vw);
+  z-index: 10000; background: var(--tk-canvas-bg); color: var(--tk-text); border: 1px solid var(--tk-line-2);
+  border-radius: 14px; box-shadow: var(--tk-shadow); overflow: hidden; }
+.tk-palette-input { width: 100%; box-sizing: border-box; border: 0; outline: none; background: transparent;
+  color: var(--tk-text); font-size: 13px; font-family: inherit; padding: 12px 14px; border-bottom: 1px solid var(--tk-line); }
+.tk-palette-input::placeholder { color: var(--tk-dim); }
+.tk-palette-list { max-height: 320px; overflow: auto; padding: 6px; display: grid; gap: 2px; }
+.tk-palette-item { display: flex; align-items: center; gap: 8px; width: 100%; text-align: left; border: 0;
+  background: transparent; color: var(--tk-text); font-size: 12.5px; font-family: inherit; padding: 8px 10px;
+  border-radius: 8px; cursor: pointer; }
+.tk-palette-item:hover { background: var(--tk-surface); }
+.tk-palette-item[aria-selected="true"] { background: var(--tk-a-soft); color: var(--tk-a-text); font-weight: 600; }
+.tk-palette-key { margin-left: auto; flex: none; font-size: 10px; font-family: ui-monospace, monospace;
+  color: var(--tk-dim); border: 1px solid var(--tk-line); border-radius: 5px; padding: 1px 5px; }
+.tk-palette-item[aria-selected="true"] .tk-palette-key { color: var(--tk-a-text); border-color: var(--tk-a-line); }
+.tk-palette-empty { font-size: 12px; color: var(--tk-mut); padding: 14px; text-align: center; }
 /* 卡行：描边浮现行——行层描边默认透明（占位不画框），hover 才浮现 1px 描边；
    未读行常驻品牌描边，长列表里不 hover 也能一眼分辨。常驻描边只留给卡与嵌套
    预览两级，行层不参与——30s 轮询整表刷新的长列表不成卡海。行入场无动画
@@ -794,7 +840,15 @@ async function post<T extends object>(path: string, body: unknown): Promise<T> {
     body: JSON.stringify(body),
   })
   const data = await res.json() as T | { error: string }
-  if (!res.ok || 'error' in data) throw new Error('error' in data ? data.error : `HTTP ${res.status}`)
+  if (!res.ok || 'error' in data) {
+    const msg = 'error' in data ? data.error : `HTTP ${res.status}`
+    // 失败码透传（0.27 功能13）：服务端规范失败值的稳定 code 挂上 Error 随 throw 面走，
+    // 消息口径原样（仍取 data.error，既有 catch 行为零变化）——回执横幅经 failCodeOf
+    // 取回给人话文案；无 code 的失败照旧裸 Error
+    const raw = data as Record<string, unknown>
+    const code = typeof raw['code'] === 'string' && raw['code'] !== '' ? raw['code'] : undefined
+    throw codedError(code, msg)
+  }
   return data
 }
 
@@ -1248,7 +1302,7 @@ ${matrixRows}
 // 展示件
 // ---------------------------------------------------------------------------
 
-export function PendingList({ rows, query, home, t, lang, onExport, onChainFilter, onTakeInbox, takeBusyId, onDismiss, dismissBusyId, pins, onPin, onUnpin, pinBusyId, includeBody, onToggleIncludeBody, bodyHits, bodyBusy, bodyErr, machineName }: {
+export function PendingList({ rows, query, home, t, lang, onExport, onChainFilter, onTakeInbox, takeBusyId, onDismiss, dismissBusyId, pins, onPin, onUnpin, pinBusyId, includeBody, onToggleIncludeBody, bodyHits, bodyBusy, bodyErr, machineName, cursorId, onVisibleRows }: {
   rows: PendingRow[]
   query: string
   /** 解析后的 HANDOFF_HOME（state.home）：已见集合 localStorage 键的散列源 */
@@ -1284,6 +1338,11 @@ export function PendingList({ rows, query, home, t, lang, onExport, onChainFilte
   /** 本机机器名（state.machineName，0.26 第三波接线；老 host 缺省）——
    * 点名三桶分组（mine=to=machine:本机名）的判定源；缺席则不分组不打标 */
   machineName?: string
+  /** 键盘语法光标（0.27 功能10）：J/K 选中的卡 id——命中行加选中环 + 取件钮带 ↵ 提示 */
+  cursorId?: string | null
+  /** 可见行序上报（0.27 功能10）：把本组件滤后排序的最终可见序列交回工作台，
+   * J/K/Enter 在其上移动/接管——键盘流与按钮共享同一可见集，绝不另算一份 */
+  onVisibleRows?: (rows: PendingRow[]) => void
 }): ReturnType<typeof createElement> {
   // 已见集合：localStorage 按 HANDOFF_HOME 散列分键；打开过（展开过）即记为已见。
   // 存储不可写时退化为仅本会话记住（loadSeenSet/saveSeenSet 全程不抛）。
@@ -1380,6 +1439,11 @@ export function PendingList({ rows, query, home, t, lang, onExport, onChainFilte
   const mainRows = visible.filter((r) => r.lowInfo !== true)
   const groups = groupAdjacent(mainRows)
   const facets = sourceFacets(rows)
+  // 键盘语法光标（0.27 功能10）：可见行序上交工作台（J/K/Enter 的移动/接管基准）——
+  // 按**显示序**报（主列表在前，低信息组展开时其成员才入列）；effect 每渲染上报一次，
+  // 父侧写 ref 不触发重渲染、无回环
+  const lowOpen = openIds.has('bt-lowinfo')
+  useEffect(() => { onVisibleRows?.([...mainRows, ...(lowOpen ? lowRows : [])]) })
 
   // 来源筛选 chips：全部 + 各家（带计数）。「只看新卡」不混进来源组——它是未读开关，
   // 独立成复选框行（aria 语义干净：来源组只管来源）
@@ -1442,12 +1506,14 @@ export function PendingList({ rows, query, home, t, lang, onExport, onChainFilte
     const isNew = !seen.has(p.id)
     const bucket = bucketOfRow(p)
     const pointed = pointedMachineOf(p.to)
+    const isCursor = cursorId === p.id
     // 外层是中性容器：预览与「导出 .md」按钮必须是 role=button 行的**兄弟**节点——
     // 嵌套可交互元素违反 ARIA 禁则（stopPropagation 只解决事件，不解决语义）
     return createElement('div', { key: p.id, className: inGroup ? 'bt-pending-member' : undefined },
       createElement('div', {
-      className: `bt-pending${open ? ' bt-pending-open' : ''}${isNew ? ' bt-pending-unread' : ''}`,
+      className: `bt-pending${open ? ' bt-pending-open' : ''}${isNew ? ' bt-pending-unread' : ''}${isCursor ? ' bt-pending-cursor' : ''}`,
       title: p.id,
+      'data-pending-id': p.id,
       role: 'button',
       tabIndex: 0,
       'aria-expanded': open,
@@ -1519,8 +1585,10 @@ export function PendingList({ rows, query, home, t, lang, onExport, onChainFilte
             className: 'bt-btn',
             disabled: takeBusyId !== null,
             onClick: () => { onTakeInbox(p) },
-            title: t('inboxTakeTitle'),
-          }, takeBusyId === p.id ? t('deliveringBtn') : t('inboxTakeBtn')),
+            title: isCursor ? `${t('inboxTakeTitle')}（Enter）` : t('inboxTakeTitle'),
+          }, takeBusyId === p.id ? t('deliveringBtn') : t('inboxTakeBtn'),
+          // 键盘语法（0.27 功能10）：光标行的取件钮旁标 ↵——Enter 与本钮共用同一 handler
+          isCursor ? createElement('span', { className: 'tk-navkey', 'aria-hidden': true }, '↵') : null),
           // 置顶 / 取消置顶（0.26 triage 接线）：幂等本机视图动作，POST pin/unpin 端点
           createElement('button', {
             className: 'bt-btn',
@@ -2163,6 +2231,188 @@ export function RelayLedgerBlock({ t, lang, onJump }: {
 }
 
 // ---------------------------------------------------------------------------
+// 团队与设备签收（0.3-S1 接线）：team-bridge / cross-device 纯函数经 v3 只读端点的
+// **真实台账**呈现面——GET /dsh-takeover/v3/team（v3/team.jsonl worker 快照 ×
+// needsHumanAttention/mergeTeamStates × workerStateToCardDraft 卡草稿）+
+// GET /dsh-takeover/v3/devices（pending 卡 × v3/devices.jsonl 已落状态 × renderDeviceInbox
+// 四分组）。懒加载（展开才拉，30s 主轮询不背这笔账）、纯只读——不造编排内核、不做推送
+// 网关、没有任何接管/签收写侧动作。设置卡（Panel）内嵌同一 WorkspaceBody：面板与设置卡
+// 同见。两路各自独立失败各自如实（fail-open：一端不可得不遮蔽另一端）；台账空态诚实。
+// ---------------------------------------------------------------------------
+
+/** v3/team 响应的防御式读取形态（host 半立约产出；客户端多退少补） */
+type V3TeamBody = {
+  ok: boolean
+  error?: string
+  note?: string
+  attention?: { needed?: boolean; actionableCount?: number; readyCount?: number; urgent?: { teamId?: string; workerId?: string; role?: string; status?: string } | null }
+  merged?: { teams?: Array<{ teamId?: string; readyCount?: number; actionable?: Array<{ teamId?: string; workerId?: string; role?: string; status?: string; question?: string; refs?: string[]; updatedAt?: string }> }> }
+  drafts?: Array<{ ok?: boolean; draft?: { team?: { teamId?: string; workerId?: string; status?: string; needsHuman?: boolean }; sections?: { goal?: string } } }>
+}
+
+/** v3/devices 响应（renderDeviceInbox 的 DeviceInboxView） */
+type V3DevicesBody = {
+  ok: boolean
+  error?: string
+  device?: { id?: string; kind?: string }
+  groups?: { needsMe?: unknown[]; mine?: unknown[]; archived?: unknown[]; stale?: unknown[] }
+  total?: number
+  skipped?: number
+  otherDevices?: number
+}
+
+export function TeamDeviceBlock({ t, lang }: {
+  t: Translate
+  lang: Lang
+}): ReturnType<typeof createElement> {
+  const [open, setOpen] = useState(false)
+  const [team, setTeam] = useState<V3TeamBody | null>(null)
+  const [devices, setDevices] = useState<V3DevicesBody | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [teamErr, setTeamErr] = useState<string | null>(null)
+  const [deviceErr, setDeviceErr] = useState<string | null>(null)
+  const load = (): void => {
+    if (busy) return
+    setBusy(true)
+    // 两端点各自独立拉取、各自独立失败（fail-open：一端不可得不遮蔽另一端）
+    void getJson<V3TeamBody>('/dsh-takeover/v3/team')
+      .then((b) => { setTeam(b); setTeamErr(null); return undefined })
+      .catch((e: unknown) => { setTeamErr(e instanceof Error ? e.message : String(e)) })
+    void getJson<V3DevicesBody>('/dsh-takeover/v3/devices')
+      .then((b) => { setDevices(b); setDeviceErr(null); return undefined })
+      .catch((e: unknown) => { setDeviceErr(e instanceof Error ? e.message : String(e)) })
+      .finally(() => setBusy(false))
+  }
+  const toggle = (): void => {
+    const next = !open
+    setOpen(next)
+    // 每次展开都重拉：worker 状态与签收态是活的台账，快照过时即谎报（只读拉取零成本）
+    if (next) load()
+  }
+  const actionable = team?.attention?.actionableCount
+  const head = createElement('div', {
+    className: `bt-history-head bt-pending${open ? ' ' + 'bt-pending-open' : ''}`,
+    role: 'button',
+    tabIndex: 0,
+    'aria-expanded': open,
+    'aria-label': t('teamDeviceToggleAria'),
+    onClick: toggle,
+    onKeyDown: (e: { key: string; preventDefault(): void }) => {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle() }
+    },
+  },
+    createElement('span', { className: 'bt-pend-icon', 'aria-hidden': true }, '🧩'),
+    createElement('span', { className: 'bt-pending-title' }, t('teamDeviceTitle')),
+    typeof actionable === 'number' && actionable > 0
+      ? createElement('span', { className: 'bt-tag bt-tag-new', title: t('teamDeviceBadgeTitle') }, String(actionable))
+      : null,
+    createElement('span', { className: 'bt-pending-chev', 'aria-hidden': true }, '▸'),
+  )
+  let body: ReturnType<typeof createElement> | null = null
+  if (open) {
+    const loading = busy && team === null && devices === null
+    // ── 团队 worker 状态卡 ──
+    let teamSection: ReturnType<typeof createElement> | null
+    if (teamErr !== null) {
+      teamSection = createElement('div', { className: 'bt-history-state bt-history-err' }, t('teamFail', { error: teamErr }))
+    } else if (team === null) {
+      teamSection = createElement('div', { className: 'bt-history-state' }, loading ? t('teamDeviceLoading') : '')
+    } else if (team.ok !== true) {
+      teamSection = createElement('div', { className: 'bt-history-state bt-history-err' }, t('teamFail', { error: typeof team.error === 'string' ? team.error : '未知错误' }))
+    } else if (typeof team.note === 'string' && team.note !== '') {
+      teamSection = createElement('div', { className: 'bt-banner bt-banner-info' }, team.note, teamDevicesEmptyNote(t))
+    } else {
+      const teams = Array.isArray(team.merged?.teams) ? team.merged!.teams : []
+      const needed = team.attention?.needed === true
+      const urgent = team.attention?.urgent
+      const teamRows = teams.map((g, i) => {
+        const workers = Array.isArray(g.actionable) ? g.actionable : []
+        const ready = typeof g.readyCount === 'number' ? g.readyCount : 0
+        return createElement('div', { key: `tm-${i}`, className: 'bt-history-row bt-pending', 'data-team': ledStr(g.teamId) },
+          createElement('span', { className: 'bt-pend-main' },
+            createElement('span', { className: 'bt-pend-line1' },
+              createElement('span', { className: 'bt-pending-title' }, ledStr(g.teamId)),
+              ready > 0 ? createElement('span', { className: 'bt-tag bt-tag-group', title: t('teamReadyFoldTitle') }, t('teamReadyFold', { n: ready })) : null,
+            ),
+            ...workers.map((w, j) => createElement('span', { className: 'bt-pend-line1', key: `w-${j}` },
+              createElement('span', { className: 'bt-tag bt-tag-lowinfo' }, ledStr(w.status)),
+              createElement('span', { className: 'bt-pending-title' }, `${ledStr(w.workerId)}（${ledStr(w.role)}）`),
+              createElement('span', { className: 'bt-pend-meta' },
+                ledStr(w.question) !== '' ? `${t('teamQuestion')}：${ledStr(w.question)}` : '',
+              ),
+            )),
+            workers.length === 0 ? createElement('span', { className: 'bt-pend-line1' }, t('teamNoneActionable')) : null,
+          ),
+        )
+      })
+      teamSection = createElement('div', { className: 'bt-history-body' },
+        createElement('div', { className: 'bt-history-state' }, t('teamSectionTitle')),
+        needed && urgent !== null && urgent !== undefined
+          ? createElement('div', { className: 'bt-banner bt-banner-err' },
+              `${t('teamUrgentLead')} ${ledStr(urgent.teamId)} / ${ledStr(urgent.workerId)}（${ledStr(urgent.role)}）· ${ledStr(urgent.status)}`)
+          : null,
+        !needed ? createElement('div', { className: 'bt-banner bt-banner-info' }, t('teamNoneNeeded', { n: typeof team.attention?.readyCount === 'number' ? team.attention.readyCount : 0 })) : null,
+        ...teamRows,
+      )
+    }
+    // ── 设备签收状态 ──
+    let deviceSection: ReturnType<typeof createElement> | null
+    if (deviceErr !== null) {
+      deviceSection = createElement('div', { className: 'bt-history-state bt-history-err' }, t('deviceFail', { error: deviceErr }))
+    } else if (devices === null) {
+      deviceSection = createElement('div', { className: 'bt-history-state' }, '')
+    } else if (devices.ok !== true) {
+      deviceSection = createElement('div', { className: 'bt-history-state bt-history-err' }, t('deviceFail', { error: typeof devices.error === 'string' ? devices.error : '未知错误' }))
+    } else {
+      const g = devices.groups ?? {}
+      const needsMe = Array.isArray(g.needsMe) ? g.needsMe : []
+      const mine = Array.isArray(g.mine) ? g.mine : []
+      const archivedN = Array.isArray(g.archived) ? g.archived.length : 0
+      const staleN = Array.isArray(g.stale) ? g.stale.length : 0
+      const row = (item: unknown, key: string): ReturnType<typeof createElement> => {
+        const o = (item !== null && typeof item === 'object' ? item : {}) as Record<string, unknown>
+        const updatedAt = ledNum(o['updatedAt'])
+        return createElement('div', { className: 'bt-history-row bt-pending', key, 'data-device-card': ledStr(o['id']) },
+          createElement('span', { className: 'bt-pend-main' },
+            createElement('span', { className: 'bt-pend-line1' },
+              createElement('span', { className: 'bt-pending-title' }, ledStr(o['title']) !== '' ? ledStr(o['title']) : ledStr(o['id'])),
+              createElement('span', { className: 'bt-tag bt-tag-lowinfo' }, ledStr(o['state'])),
+            ),
+            createElement('span', { className: 'bt-pend-meta' },
+              `${ledStr(o['source'])} · ${updatedAt > 0 ? fmtTime(new Date(updatedAt).toISOString(), lang) : t('noTime')}`,
+            ),
+          ),
+        )
+      }
+      const emptyAll = needsMe.length === 0 && mine.length === 0 && archivedN === 0 && staleN === 0 && ledNum(devices.otherDevices) === 0
+      deviceSection = createElement('div', { className: 'bt-history-body' },
+        createElement('div', { className: 'bt-history-state' },
+          `${t('deviceSectionTitle')}（${t('deviceViewLabel')} ${ledStr(devices.device?.id) !== '' ? ledStr(devices.device!.id) : 'local'}）`),
+        emptyAll
+          ? createElement('div', { className: 'bt-banner bt-banner-info' }, t('deviceEmpty'))
+          : null,
+        needsMe.length > 0 ? createElement('div', { className: 'bt-history-state' }, t('deviceNeedsMe', { n: needsMe.length })) : null,
+        ...needsMe.map((item, i) => row(item, `nm-${i}`)),
+        mine.length > 0 ? createElement('div', { className: 'bt-history-state' }, t('deviceMine', { n: mine.length })) : null,
+        ...mine.map((item, i) => row(item, `mn-${i}`)),
+        archivedN > 0 || staleN > 0 || ledNum(devices.otherDevices) > 0
+          ? createElement('div', { className: 'bt-history-state' },
+              [archivedN > 0 ? t('deviceArchived', { n: archivedN }) : '', staleN > 0 ? t('deviceStale', { n: staleN }) : '',
+                ledNum(devices.otherDevices) > 0 ? t('deviceOther', { n: ledNum(devices.otherDevices) }) : ''].filter((s) => s !== '').join(' · '))
+          : null,
+      )
+    }
+    body = createElement('div', { className: 'bt-history-body' }, teamSection, deviceSection)
+  }
+  return createElement('div', { className: 'bt-history', 'data-bt-team-device': '1' }, head, body)
+}
+
+/** 台账空态附注（团队与设备共用一句：数据从哪来，如实指引） */
+function teamDevicesEmptyNote(t: Translate): ReturnType<typeof createElement> {
+  return createElement('span', { className: 'bt-pend-meta' }, ` ${t('teamDeviceEmptyNote')}`)
+}
+
+// ---------------------------------------------------------------------------
 // 总线体检（0.26 doctor 接线）：state.doctor 在场且有发现时渲染——issues 按严重度
 // 分级展示（error/warn/info），扫描覆盖面与降级附注如实附尾。零发现整块不渲染
 //（健康即安静；state 里仍带 ok:true 的完整报告供消费方核）。
@@ -2338,12 +2588,12 @@ export function PickupGuide({ target, lang, t }: { target: OutboundTarget; lang:
 /** 交接出去卡：当前会话 → 共享收件箱 → 对面接手。
  * 一键把寄存指令 queue 进本会话（sessionId 由宿主座位注入）；
  * 老宿主拿不到 sessionId 时自动退回复制路径（粘进输入框效果相同）。 */
-export function SendCard({ sessionId, t, lang, onError, onNotice, bare }: {
+export function SendCard({ sessionId, t, lang, onNotice, bare }: {
   sessionId?: string
   t: Translate
   lang: Lang
-  onError: (msg: string) => void
-  onNotice: (msg: string) => void
+  /** 操作回执统一横幅（0.27 功能13）：寄存成功绿 / 失败红 / 降级待确认黄，8s 自清 */
+  onNotice: (msg: string, tone?: NoticeTone) => void
   /** bare=true：无卡片壳/无标题/无说明——嵌入分段动作卡的窗格用 */
   bare?: boolean
 }): ReturnType<typeof createElement> {
@@ -2353,15 +2603,16 @@ export function SendCard({ sessionId, t, lang, onError, onNotice, bare }: {
   const [copied, setCopied] = useState(false)
   const copyTimer = useRef<number | undefined>(undefined)
 
-  const copyInstruction = (text: string, notice: string): void => {
+  const copyInstruction = (text: string, notice: string, tone: NoticeTone = 'warn'): void => {
     void copyText(text)
       .then(() => {
         setCopied(true)
         window.clearTimeout(copyTimer.current)
         copyTimer.current = window.setTimeout(() => setCopied(false), 2400)
-        onNotice(notice)
+        onNotice(notice, tone)
       })
-      .catch((e: unknown) => onError(e instanceof Error ? e.message : String(e)))
+      // 降级动作自身也失败=寄存彻底失败：统一横幅失败红（不吞错）
+      .catch((e: unknown) => onNotice(errorMessage(e), 'err'))
   }
 
   const targetLabelText = OUTBOUND_LABELS[target][lang]
@@ -2369,26 +2620,27 @@ export function SendCard({ sessionId, t, lang, onError, onNotice, bare }: {
     if (busy) return
     const instruction = outboundCommand(lang, target === 'any' ? undefined : targetLabelText)
     if (sessionId === undefined || sessionId === '') {
-      // 老宿主：座位没带 sessionId——复制指令，用户粘进输入框（语义一致）
-      copyInstruction(instruction, t('sendCopiedNotice'))
+      // 老宿主：座位没带 sessionId——复制指令，用户粘进输入框（语义一致）：降级待确认黄
+      copyInstruction(instruction, t('sendCopiedNotice'), 'warn')
       return
     }
     setBusy(true)
-    void post<{ ok: true } | { ok: false; error: string; instruction?: string }>('/dsh-takeover/send', { sessionId, lang, target })
+    void post<{ ok: true } | { ok: false; error: string; code?: string; instruction?: string }>('/dsh-takeover/send', { sessionId, lang, target })
       .then((r) => {
         if (r.ok) {
           setSent(true)
-          onNotice(t('sentNotice'))
+          onNotice(t('sentNotice'), 'ok')
           return undefined
         }
-        // 规范降级：服务端带回指令 → 复制路径（失败原因随横幅浮出，不吞错）
+        // 规范降级：服务端带回指令 → 复制路径（失败原因随横幅浮出，不吞错）：待确认黄
         if (typeof r.instruction === 'string' && r.instruction !== '') {
-          copyInstruction(r.instruction, `${t('sendFallbackNotice')}：${r.error}`)
+          copyInstruction(r.instruction, `${t('sendFallbackNotice')}：${r.error}`, 'warn')
           return undefined
         }
-        throw new Error(r.error)
+        throw codedError(r.code, r.error)
       })
-      .catch((e: unknown) => onError(e instanceof Error ? e.message : String(e)))
+      // 寄存失败走统一回执横幅（0.27 功能13）：失败红 + 失败码人话
+      .catch((e: unknown) => onNotice(failBannerText(failCodeOf(e), errorMessage(e), lang), 'err'))
       .finally(() => setBusy(false))
   }
 
@@ -2597,7 +2849,9 @@ export function MemoryCard({ t, lang, onError, onNotice, onPushed, defaultOpen, 
 /** 新手帮助 / FAQ：问答列表本体（显隐由挂载方的按钮控制——工作台在浮层标题栏，
  * 设置卡在头卡按钮；不再各占一整行） */
 export function HelpCard({ t }: { t: Translate }): ReturnType<typeof createElement> {
-  const entries = [1, 2, 3, 4, 5, 6, 7, 8].map((i) => ({
+  // qa1-8 是常规问答；qa9 是卡面标记术语的二级解释（0.27 功能12：概念渐进披露——
+  // 四态/三态裁决/tombstone/T8 不上首屏，只在指南/帮助这类二级面展开）
+  const entries = [1, 2, 3, 4, 5, 6, 7, 8, 9].map((i) => ({
     q: t(`qa${i}q`),
     a: t(`qa${i}a`),
   }))
@@ -2621,6 +2875,23 @@ export function HelpCard({ t }: { t: Translate }): ReturnType<typeof createEleme
       ...entries.map((e, i) => createElement('div', { key: i, style: { marginBottom: 8 } },
         createElement('div', { style: { fontWeight: 600, marginBottom: 2 } }, e.q),
         createElement('div', { style: { opacity: 0.85 } }, e.a),
+      )),
+    ),
+    // 键盘速查表（0.27 功能10）：G 和弦/J/K/Enter 与既有键位的唯一常驻清单（? 速查）；
+    // 键位与 handler 的对应在 keyboard-grammar.spec 逐条钉住
+    createElement('div', { 'data-kbd-sheet': '1', style: { marginTop: 10, paddingTop: 8, borderTop: '1px dashed var(--bt-line)' } },
+      createElement('div', { style: { fontWeight: 600, marginBottom: 4 } }, t('kbdTitle')),
+      ...([
+        ['G I · G B · G H · G M · G ?', t('kbdRowViews')],
+        ['J / K', t('kbdRowCursor')],
+        ['Enter', t('kbdRowTake')],
+        ['/', t('kbdRowFilter')],
+        ['Ctrl / ⌘ + K', t('kbdRowPalette')],
+        ['↑ / ↓', t('kbdRowRail')],
+        ['Esc', t('kbdRowEsc')],
+      ] as Array<[string, string]>).map(([k, d], i) => createElement('div', { key: i, style: { display: 'flex', gap: 8, marginBottom: 2 } },
+        createElement('span', { style: { flex: 'none', minWidth: 168, fontFamily: 'ui-monospace, monospace', fontSize: 11, opacity: 0.9 } }, k),
+        createElement('span', { style: { opacity: 0.85 } }, d),
       )),
     ),
   )
@@ -2651,19 +2922,23 @@ interface PreflightCardView {
 /** 列表响应的运行证据字段（0.26 第三波接线 server 附带 runningIds；老 host 缺省 undefined） */
 type BrowserListBody = SessionListBody & { runningIds?: unknown }
 
-export function ForeignBrowser({ state, t, lang, onError, onNotice, navigate, bare, active }: {
+export function ForeignBrowser({ state, t, lang, onError, onNotice, navigate, bare, active, registerTakeoverCommand }: {
   state: TakeoverState | null
   t: Translate
   lang: Lang
+  /** 浏览/复制等非操作面异常（列表拉取失败等）——不占操作回执横幅口径 */
   onError: (msg: string) => void
-  /** 软回执横幅（ 降级原因等，8s 自清）——降级不吞错 */
-  onNotice: (msg: string) => void
+  /** 操作回执统一横幅（0.27 功能13）：接管成功绿 / 失败红 / 降级待确认黄，8s 自清 */
+  onNotice: (msg: string, tone?: NoticeTone) => void
   /** 投递成功后切换到新会话（宿主 uiWorkspace.openSession；缺席回 false 走树内提示） */
   navigate: (sessionId: string) => boolean
   /** bare=true：无卡片壳/标题/说明——嵌入分段动作卡窗格用（内容自动前置） */
   bare?: boolean
   /** active=true：窗格激活（分段器选中）——bare 模式下据此自动载入首店 */
   active?: boolean
+  /** 命令面板接管命令注册（0.27 功能9）：列表有可见行时上注册「行钮同一 runTakeover 闭包」，
+   * 无行/投递中注销 null——面板动作与行按钮共用同一 handler，绝不另写一份接管逻辑 */
+  registerTakeoverCommand?: (fn: (() => void) | null) => void
 }): ReturnType<typeof createElement> {
   const providers = state?.providers ?? []
   // 选中家：bare 模式自动前置会话最多的可用家（内容默认可见——「点谁读谁」的
@@ -2796,7 +3071,8 @@ export function ForeignBrowser({ state, t, lang, onError, onNotice, navigate, ba
       if (card !== null) {
         if (card.verdict === 'decline') {
           setBusyKey(null)
-          onError(t('preflightDeclineBanner', { basis: gateBasis(card) }))
+          // 拦停即本次接管的回执（0.27 功能13）：统一横幅失败红，理由随行
+          onNotice(t('preflightDeclineBanner', { basis: gateBasis(card) }), 'err')
           return
         }
         if (card.verdict === 'wounded') {
@@ -2804,38 +3080,44 @@ export function ForeignBrowser({ state, t, lang, onError, onNotice, navigate, ba
           setPendingGate({ key, mode, id, card })
           return
         }
-        // ready：checks 含 unknown（死活未知/未核验）时 basis 附注浮出，不吞
+        // ready：checks 含 unknown（死活未知/未核验）时 basis 附注浮出，不吞——
+        // fail-open 附注按待确认黄出（放行了但要用户心里有数）
         const checks = Array.isArray(card.checks) ? card.checks : []
         if (checks.some((c) => c !== null && typeof c === 'object' && (c as Record<string, unknown>)['state'] === 'unknown')) {
-          onNotice(t('preflightReadyNote', { basis: gateBasis(card) }))
+          onNotice(t('preflightReadyNote', { basis: gateBasis(card) }), 'warn')
         }
       } else {
-        onNotice(t('preflightFailNote', { error: '预检端点不可达' }))
+        // 预检端点不可达（fail-open 放行）：如实说明，待确认黄——不静默假装查过
+        onNotice(t('preflightFailNote', { error: '预检端点不可达' }), 'warn')
       }
     } else {
       setPendingGate(null)
     }
-    void post<{ ok: true; sessionId: string; title: string } | { ok: false; error: string }>(
+    void post<{ ok: true; sessionId: string; title: string } | { ok: false; error: string; code?: string }>(
       '/dsh-takeover/takeover',
       { mode, provider, reference: id, lang },
     )
       .then((r) => {
-        if (!r.ok) throw new Error(r.error)
+        if (!r.ok) throw codedError(r.code, r.error)
         setDeliveredKey(key)
         const switched = navigate(r.sessionId)
-        onNotice(t(switched ? 'deliveredNoticeNav' : 'deliveredNotice', { title: r.title }))
+        onNotice(t(switched ? 'deliveredNoticeNav' : 'deliveredNotice', { title: r.title }), 'ok')
         return undefined
       })
       .catch((e: unknown) => {
-        const reason = e instanceof Error ? e.message : String(e)
+        // 降级回执同样消费失败码人话（0.27 功能13）：code 在场给人话+括注，缺席原文随行
+        const reason = failBannerText(failCodeOf(e), errorMessage(e), lang)
         copyText(fallback)
           .then(() => {
             setCopied(key)
             window.clearTimeout(copyTimer.current)
             copyTimer.current = window.setTimeout(() => setCopied(null), 2400)
-            onNotice(t('fallbackNotice', { reason }))
+            // 降级成功（指令已复制，待用户粘贴）：有产出但要接手——待确认黄
+            onNotice(t('fallbackNotice', { reason }), 'warn')
           })
-          .catch((ce: unknown) => onError(ce instanceof Error ? ce.message : String(ce)))
+          // 连复制都失败=本次接管彻底失败：投递失败原因（含失败码人话）+ 复制失败随行，
+          // 统一横幅失败红，两头都不吞
+          .catch((ce: unknown) => onNotice(`${failBannerText(failCodeOf(e), reason, lang)}；${t('fallbackCopyFail')}：${errorMessage(ce)}`, 'err'))
       })
       .finally(() => setBusyKey(null))
   }
@@ -2981,6 +3263,19 @@ export function ForeignBrowser({ state, t, lang, onError, onNotice, navigate, ba
   const visible = filterByCwd(matched, cwdEffective).filter((r) => !isSubagentSession(r)).filter(runKeep)
   // 子代理/工作流会话收进次级折叠组（agent-sessions #49、cc-sessions #3 两家用户各自请求）
   const subRows = filterByCwd(matched, cwdEffective).filter(isSubagentSession).filter(runKeep)
+  // 命令面板接管命令注册（0.27 功能9）：上注册的就是行钮 onClick 里的同一 runTakeover 闭包
+  //（首个可见行）；无可见行/投递中注销——面板不另写接管逻辑，也就不存在两份行为。
+  // 依赖只随首行 id 与投递态变化，注册函数经 useCallback 稳定不回环
+  const firstRow = visible[0]
+  const firstRowId = firstRow !== undefined ? firstRow.id : ''
+  useEffect(() => {
+    const reg = registerTakeoverCommand
+    if (reg === undefined) return
+    reg(firstRowId !== '' && busyKey === null
+      ? (): void => { void runTakeover(`take:${firstRowId}`, 'take', firstRowId) }
+      : null)
+    return () => { reg(null) }
+  }, [firstRowId, busyKey, registerTakeoverCommand])
 
   // 次级折叠组（与收件箱低信息组同款交互：组头开合，默认收起）
   const subGroupNode = subRows.length > 0
@@ -3072,31 +3367,52 @@ export function ForeignBrowser({ state, t, lang, onError, onNotice, navigate, ba
           ),
           // 接管预检「带伤接管」待确认门（0.26 第三波接线）：wounds 逐条可读 +
           // 「仍要接管」（confirmed=true 跳过预检直投）与「取消」两个出路；decline 不成门直接拦停
+          // 待确认门走三色闭集的黄（0.27-13）；真机轮发现误用 info（中性注记类）当场归位
           pendingGate !== null
-            ? createElement('div', { className: 'bt-banner bt-banner-info', key: 'pf-gate', style: { display: 'grid', gap: 6 } },
-                createElement('span', { style: { fontWeight: 600 } }, t('preflightWoundedBanner', { n: gateWounds(pendingGate.card).length })),
-                gateBasis(pendingGate.card) !== '' ? createElement('span', { className: 'bt-fsprev-warn' }, gateBasis(pendingGate.card)) : null,
-                createElement('div', { role: 'list', 'aria-label': t('preflightWoundAria'), style: { display: 'grid', gap: 2 } },
-                  gateWounds(pendingGate.card).map((w, i) => createElement('span', { key: `w-${i}`, className: 'bt-fsprev-line', role: 'listitem' },
-                    createElement('b', null, `[${w.kind}] `),
-                    w.item !== '' ? w.item : null,
-                    w.detail !== '' ? ` — ${w.detail}` : null,
+            ? (() => {
+                const wounds = gateWounds(pendingGate.card)
+                // 按 kind 分组：integrity（致命，红点）优先，scene / reader（黄点）随后——
+                // 分组标题 + 严重度色点取代此前一长串平铺的 [scene] 文本，扫一眼就知轻重
+                const groupOrder = ['integrity', 'scene', 'reader'] as const
+                const groupLabels: Record<string, string> = lang === 'en'
+                  ? { integrity: 'Log integrity', scene: 'File scene', reader: 'Reader fidelity' }
+                  : { integrity: '日志完整性', scene: '文件现场', reader: '读取器降级' }
+                const groups = groupOrder
+                  .map((kind) => ({ kind, items: wounds.filter((w) => w.kind === kind) }))
+                  .filter((g) => g.items.length > 0)
+                return createElement('div', { className: 'bt-banner-warn bt-preflight-gate', key: 'pf-gate', style: { display: 'grid', gap: 4 } },
+                  createElement('span', { className: 'bt-preflight-title' }, t('preflightWoundedBanner', { n: wounds.length })),
+                  gateBasis(pendingGate.card) !== '' ? createElement('span', { className: 'bt-preflight-basis' }, gateBasis(pendingGate.card)) : null,
+                  ...groups.map((g) => createElement('div', { key: g.kind, className: 'bt-preflight-group', role: 'group' },
+                    createElement('div', { className: 'bt-preflight-group-h' }, `${groupLabels[g.kind]} · ${g.items.length}`),
+                    ...g.items.map((w, i) => createElement('div', {
+                      key: `${g.kind}-${i}`,
+                      className: 'bt-preflight-line',
+                      role: 'listitem',
+                    },
+                      createElement('span', { className: `bt-preflight-dot${g.kind === 'integrity' ? ' bt-preflight-dot-sev' : ''}` }),
+                      createElement('span', null,
+                        `[${w.kind}] `,
+                        w.item !== '' ? w.item : w.detail,
+                        w.item !== '' && w.detail !== '' ? ` — ${w.detail}` : null,
+                      ),
+                    )),
                   )),
-                ),
-                createElement('div', { style: { display: 'flex', gap: 8 } },
-                  createElement('button', {
-                    className: 'bt-btn bt-btn-xs bt-btn-primary',
-                    type: 'button',
-                    disabled: busyKey !== null,
-                    onClick: () => { const g = pendingGate; setPendingGate(null); void runTakeover(g.key, g.mode, g.id, true) },
-                  }, t('preflightProceedBtn')),
-                  createElement('button', {
-                    className: 'bt-btn bt-btn-xs',
-                    type: 'button',
-                    onClick: () => setPendingGate(null),
-                  }, t('envCancel')),
-                ),
-              )
+                  createElement('div', { style: { display: 'flex', gap: 8, marginTop: 6 } },
+                    createElement('button', {
+                      className: 'bt-btn bt-btn-xs bt-btn-primary',
+                      type: 'button',
+                      disabled: busyKey !== null,
+                      onClick: () => { const g = pendingGate; setPendingGate(null); void runTakeover(g.key, g.mode, g.id, true) },
+                    }, t('preflightProceedBtn')),
+                    createElement('button', {
+                      className: 'bt-btn bt-btn-xs',
+                      type: 'button',
+                      onClick: () => setPendingGate(null),
+                    }, t('envCancel')),
+                  ),
+                )
+              })()
             : null,
           createElement('div', { className: 'bt-sub bt-fs-count', key: 'fs-count' },
             list.total === 0
@@ -3265,6 +3581,135 @@ function useTakeoverPolling(sessionId?: string): {
 declare const __PANEL_VERSION__: string
 const PANEL_VERSION: string = typeof __PANEL_VERSION__ === 'string' ? __PANEL_VERSION__ : 'v?'
 
+// ---------------------------------------------------------------------------
+// 0.27 功能13：操作回执统一横幅——接管/寄存/救生艇/批量/签收/续接的回执全部走
+// showNotice 一处，三色闭集（成功绿 / 失败红 / 待确认黄），CSS 类 bt-banner-{tone}
+// 落 --tk-* token（组件零裸色）。本节纯函数不触 DOM，node 里可直测。
+// ---------------------------------------------------------------------------
+
+/** 回执三色闭集（DESIGN §2 状态三色唯一映射）：ok=成功绿 / err=失败红 / warn=待确认黄。
+ * 降级动作（一键投递失败退回复制、救生艇出卡但同步失败、预检 fail-open 附注）按
+ * 「待确认」出黄——动作有产出但需要用户接手，不冒充全绿。 */
+export type NoticeTone = 'ok' | 'err' | 'warn'
+
+/** 回执横幅自动消失时长——0.27 前已立的 8s 策略，本版原样保留（唯一常量，测试可断言） */
+export const NOTICE_TTL_MS = 8000
+
+/** 回执状态值：三色闭集 + 文本（横幅 DOM 文本可断言——DESIGN §7 DO） */
+export interface NoticeReceipt { tone: NoticeTone; text: string }
+
+/** 带失败码的错误：端点规范失败值上的稳定 code 挂上 Error 随 throw 面走（0.27 功能5
+ * 的服务端边界已给失败值补 code），catch 侧经 failCodeOf 取回；code 不改变 Error 语义。 */
+export function codedError(code: string | undefined | null, error: string): Error {
+  const e = new Error(error)
+  ;(e as Error & { code?: string }).code = typeof code === 'string' && code !== '' ? code : undefined
+  return e
+}
+
+/** 取回 codedError 挂的稳定 code；非 Error / 未挂码 / 空串 → undefined（调用方按无 code 处理） */
+export function failCodeOf(e: unknown): string | undefined {
+  if (!(e instanceof Error)) return undefined
+  const c = (e as Error & { code?: string }).code
+  return typeof c === 'string' && c !== '' ? c : undefined
+}
+
+/** catch 侧 error 值的人话化统一口径：Error.message 优先，非 Error 走 String（不编不吞） */
+export function errorMessage(e: unknown): string {
+  return e instanceof Error ? e.message : String(e)
+}
+
+/** 失败回执文案（纯函数）：稳定 code 在场 → failcode_<CODE> 人话（复用失败码词典节，
+ * zh/en 同取）+ 原始 code 括注（可拿去对账/反馈）；code 缺席/闭集外不硬猜——闭集外交
+ * failCodeText 自归 UNKNOWN 口径，无 code 则原文原样随行（诚实降级，不编口径）。 */
+export function failBannerText(code: string | undefined | null, error: string, lang: Lang): string {
+  if (typeof code === 'string' && code !== '') {
+    return `${failCodeText(code, lang)}（${code}）`
+  }
+  return error
+}
+
+// ---------------------------------------------------------------------------
+// 0.27 功能9：命令面板当「前门」——Cmd/Ctrl+K 从「只聚焦过滤框」扩成上下文命令面板。
+// 命令表构建/过滤/选中移动是纯函数（node 可直测）；面板动作一律复用按钮既有 handler
+//（视图切换同导航轨 setView、导出同导出菜单、一键接管同 ForeignBrowser 行钮闭包注册），
+// 不分叉。面板内 ↑/↓ 移选、Enter 执行、Esc 关闭归还焦点；空 query 时数字键直达对应项。
+// ---------------------------------------------------------------------------
+
+/** 命令面板条目：hint 是条目展示的快捷键标注（数字 = 面板打开且未输入时直达）；
+ * keywords 供过滤（label 之外的中英检索词）。run 必须是既有按钮的同一 handler。 */
+export interface PaletteCommand { id: string; label: string; hint: string; keywords: string; run: () => void }
+
+/** 命令过滤（纯函数）：空 query 原序全量；非空对 label+keywords 大小写不敏感子串匹配。 */
+export function filterCommands(commands: readonly PaletteCommand[], query: string): PaletteCommand[] {
+  const q = query.trim().toLowerCase()
+  if (q === '') return [...commands]
+  return commands.filter((c) => `${c.label}\n${c.keywords}`.toLowerCase().includes(q))
+}
+
+/** 选中行随键移动（纯函数）：↑/−1、↓/+1 循环、Home 首、End 尾，其余原值；越界夹回。 */
+export function paletteMove(index: number, count: number, key: string): number {
+  if (count <= 0) return 0
+  const last = count - 1
+  const next = key === 'ArrowDown' ? (index >= last ? 0 : index + 1)
+    : key === 'ArrowUp' ? (index <= 0 ? last : index - 1)
+      : key === 'Home' ? 0
+        : key === 'End' ? last
+          : index
+  return Math.min(Math.max(next, 0), last)
+}
+
+// ---------------------------------------------------------------------------
+// 0.27 功能10：键盘语法——G I/B/H/M/? 五视图跳转（G 前缀二键，与导航轨同一 setView）、
+// J/K 在可见待取件卡间移动选中、Enter 接管选中卡（与「一键取件」按钮同一 takeInbox）。
+// 与既有 ↑/↓（导航轨循环）、/（聚焦过滤）互不占用；可编辑元素一律放行。
+// ---------------------------------------------------------------------------
+
+/** G 和弦第二键 → 目标视图（纯函数）：i/b/h/m/? 大小写不敏感，其余 null（不吞键）。
+ * h 映射交接出去（send）视图——handoff 的 h。 */
+export function gChordView(key: string): 'inbox' | 'browse' | 'send' | 'memory' | 'guide' | null {
+  const k = key.toLowerCase()
+  return k === 'i' ? 'inbox'
+    : k === 'b' ? 'browse'
+      : k === 'h' ? 'send'
+        : k === 'm' ? 'memory'
+          : k === '?' ? 'guide'
+            : null
+}
+
+/** 卡选中随 J/K 移动（纯函数）：j 下移/k 上移，首尾循环；当前不在序列里时 j 落首行、
+ * k 落末行；空序列恒 null（无卡可移）。order 是 PendingList 报告的可见行序（含低信息组）。 */
+export function cursorStep(order: readonly string[], current: string | null, dir: 'j' | 'k'): string | null {
+  const n = order.length
+  if (n === 0) return null
+  const i = current !== null ? order.indexOf(current) : -1
+  if (i === -1) return dir === 'j' ? (order[0] ?? null) : (order[n - 1] ?? null)
+  return dir === 'j' ? (order[(i + 1) % n] ?? null) : (order[(i - 1 + n) % n] ?? null)
+}
+
+// ---------------------------------------------------------------------------
+// 0.27 功能11：常驻占用环——ComposerChip 旁 28px 占用环，不开壳可见 70/85% 黄/红。
+// 数据复用 contextHealthOf + GET /state?sessionId=（chip 侧轻量轮询，fail-open：探测
+// 缺席/坏数据一律不渲染，绝不硬造）。阈值与 host 半 contexthealth.ts 同源（0.7/0.85），
+// 颜色只走 --tk-* token。点环 = 展开工作台并落处置动作（contextHealth.action 已给
+// lifeboat/deposit 处置，与预警条按钮同一 openPreview handler）。
+// ---------------------------------------------------------------------------
+
+export type RingTone = 'idle' | 'warn' | 'critical'
+
+/** 占用比 → 环色档（纯函数）：≥0.85 红（critical）、≥0.7 黄（warn）、否则中性。
+ * 阈值与 src/contexthealth.ts 的 WARN_RATIO/CRITICAL_RATIO 同源同值。 */
+export function ringToneOf(ratio: number): RingTone {
+  if (ratio >= 0.85) return 'critical'
+  if (ratio >= 0.7) return 'warn'
+  return 'idle'
+}
+
+/** 占用比 → 环进度弧（纯函数）：夹回 [0,1]，负值/超 1 不外溢。 */
+export function ringArcPct(ratio: number): number {
+  if (!Number.isFinite(ratio)) return 0
+  return Math.min(Math.max(ratio, 0), 1)
+}
+
 /** 工作台视图键：四个数据视图（常驻挂载、display 切换保状态）+ 轨底「上手指南」唤出的第五视图 */
 type WorkView = 'inbox' | 'browse' | 'send' | 'memory' | 'guide'
 
@@ -3272,7 +3717,7 @@ type WorkView = 'inbox' | 'browse' | 'send' | 'memory' | 'guide'
  * 交接出去 / 记忆快照（一键接管/定向取件/出站交接/记忆打包全在这里）。挂载面有两个——
  * composer「接力」浮层（bounded=true，壳由 ComposerChip 提供）与老宿主降级时的设置卡内嵌
  * （bounded 缺席，工作台自铺 canvas）。sessionId 由宿主座位注入（交接出去用）；缺席只降级该卡。 */
-export function WorkspaceBody({ t, locale, navigate, chrome, sessionId, showHelp, bounded }: {
+export function WorkspaceBody({ t, locale, navigate, chrome, sessionId, showHelp, bounded, onOpenSettings, armAction }: {
   t: Translate
   locale: LocaleRuntime | undefined
   navigate: (sessionId: string) => boolean
@@ -3283,6 +3728,12 @@ export function WorkspaceBody({ t, locale, navigate, chrome, sessionId, showHelp
   showHelp?: boolean
   /** 浮层挂载（有固定高度外壳：面板变 flex 列、视图体内滚） */
   bounded?: boolean
+  /** 命令面板「打开设置」命令（0.27 功能9）：设置卡内嵌（slim=false）时由 Panel 传入——
+   * 浮层挂载没有设置卡把手，命令如实缺席（上下文面板不出空命令） */
+  onOpenSettings?: () => void
+  /** 占用环点开的处置动作（0.27 功能11）：'lifeboat'/'deposit' 时挂载即落对应预览-确认
+   * （零落盘，取消零变化）——与预警条按钮同一 openPreview 入口；普通开壳为 null */
+  armAction?: 'lifeboat' | 'deposit' | null
 }): ReturnType<typeof createElement> {
   useLocaleSync(locale)
   // 有座位的工作台把当前会话 id 带进轮询：host 半据此附 state.contextHealth（0.26 预警主挂点）
@@ -3305,14 +3756,20 @@ export function WorkspaceBody({ t, locale, navigate, chrome, sessionId, showHelp
   }, [sessionId])
   // 0.3 择时决策：预警态时按需拉 v3/decision（服务端 buildDecisionBasis 的真实决策），
   // 不进主轮询（30s 不背这笔账）；非预警态/无座位 → 清空不渲染。fail-open：拉取失败不影响预警条。
+  // 0.3 旗舰3 救生艇2.0 接线：取件核验异常（死亡地图 stage=pickup 三闭集理由，已在轮询
+  // state.rejections 里）也拉同一决策端点——服务端同响应附 recovery 恢复卡（有则渲染，无则零变化）。
   type V3Decision = { ok: true; color: string; basis: string; signals: string[]; recommendHandoff: boolean } | { ok: false; error: string }
   const [v3Decision, setV3Decision] = useState<V3Decision | null>(null)
+  const [v3Recovery, setV3Recovery] = useState<NonNullable<ReturnType<typeof recoveryCardView>> | null>(null)
   const ctxLevel = state?.contextHealth?.level
+  const pickupAnomaly = (state?.rejections?.persisted ?? []).some(
+    (e) => e.stage === 'pickup' && (e.reason === 'drift_mismatch' || e.reason === 'git_unavailable' || e.reason === 'sig_tampered'),
+  )
   useEffect(() => {
-    const warn = ctxLevel === 'warn' || ctxLevel === 'critical'
-    if (!warn || sessionId === undefined || sessionId === '') { setV3Decision(null); return }
+    const arm = ctxLevel === 'warn' || ctxLevel === 'critical' || pickupAnomaly
+    if (!arm || sessionId === undefined || sessionId === '') { setV3Decision(null); setV3Recovery(null); return }
     let alive = true
-    void getJson<V3Decision>(`/dsh-takeover/v3/decision?sessionId=${encodeURIComponent(sessionId)}`)
+    void getJson<V3Decision & { recovery?: unknown }>(`/dsh-takeover/v3/decision?sessionId=${encodeURIComponent(sessionId)}`)
       .then((d) => {
         if (!alive) return
         // 防御式规整：服务端/测试 mock 可能缺字段，渲染面前补成完整结构，fail-open
@@ -3325,13 +3782,16 @@ export function WorkspaceBody({ t, locale, navigate, chrome, sessionId, showHelp
             signals: Array.isArray(raw['signals']) ? (raw['signals'] as unknown[]).filter((x): x is string => typeof x === 'string') : [],
             recommendHandoff: raw['recommendHandoff'] === true,
           })
+          // 恢复卡：服务端预警态/取件异常时附带；recoveryCardView 规整失败 → null → 零渲染
+          setV3Recovery(recoveryCardView(raw['recovery']))
         } else {
           setV3Decision(null)
+          setV3Recovery(null)
         }
       })
-      .catch(() => { if (alive) setV3Decision(null) })
+      .catch(() => { if (alive) { setV3Decision(null); setV3Recovery(null) } })
     return () => { alive = false }
-  }, [ctxLevel, sessionId])
+  }, [ctxLevel, pickupAnomaly, sessionId])
   // 0.27 功能4：整卡一等对象——链行/父子跳转统一走这里：切回收件箱 + query 置卡 id
   const jumpToCard = (id: string): void => {
     setView('inbox')
@@ -3368,12 +3828,127 @@ export function WorkspaceBody({ t, locale, navigate, chrome, sessionId, showHelp
     setView('inbox')
     window.setTimeout(() => { filterRef.current?.focus(); filterRef.current?.select() }, 0)
   }
+  // ---- 命令面板（0.27 功能9）：Ctrl/⌘+K 前门。条目动作一律复用既有按钮 handler（见
+  // paletteCommands 处注释）；开面板记下唤出前焦点，Esc/执行后归还（验收：开→过滤→回车
+  // 执行→Esc 关闭且焦点归还）。`/` 与导航轨 ↑/↓ 行为不变（面板开着时按键就地消化）----
+  const [paletteOpen, setPaletteOpen] = useState(false)
+  const [paletteQuery, setPaletteQuery] = useState('')
+  const [paletteIndex, setPaletteIndex] = useState(0)
+  // ForeignBrowser 行钮注册上来的「一键接管」闭包（行钮同一 runTakeover；无可见行为 null）
+  const [takeoverCommand, setTakeoverCommand] = useState<(() => void) | null>(null)
+  const paletteInputRef = useRef<HTMLInputElement | null>(null)
+  const paletteReturnRef = useRef<HTMLElement | null>(null)
+  const registerTakeoverCommand = useCallback((fn: (() => void) | null): void => { setTakeoverCommand(() => fn) }, [])
+  const openPalette = (): void => {
+    paletteReturnRef.current = document.activeElement as HTMLElement | null
+    setPaletteQuery('')
+    setPaletteIndex(0)
+    setPaletteOpen(true)
+  }
+  const closePalette = (): void => {
+    setPaletteOpen(false)
+    const back = paletteReturnRef.current
+    paletteReturnRef.current = null
+    window.setTimeout(() => { back?.focus() }, 0)
+  }
+  // 面板打开即焦点入过滤框（display 切换后下一轮提交再聚焦，与 focusFilter 同法）
+  useEffect(() => {
+    if (!paletteOpen) return
+    const t = window.setTimeout(() => { paletteInputRef.current?.focus() }, 0)
+    return () => { window.clearTimeout(t) }
+  }, [paletteOpen])
+  // ---- 键盘语法（0.27 功能10）：G 和弦跳视图 / J/K 移卡 / Enter 接管。可见行序由
+  // PendingList 上报（visibleRowsRef，键盘与按钮共享同一可见集）；光标只在收件箱视图生效，
+  // 可编辑元素一律放行；Enter 避开交互元素（原生点击优先）。↑/↓ 与 `/` 行为不变 ----
+  const [cardCursor, setCardCursor] = useState<string | null>(null)
+  const visibleRowsRef = useRef<PendingRow[]>([])
+  const onVisibleRows = useCallback((rs: PendingRow[]): void => { visibleRowsRef.current = rs }, [])
+  const gArmedRef = useRef(false)
+  const gTimerRef = useRef<number | undefined>(undefined)
+  const disarmG = (): void => {
+    gArmedRef.current = false
+    window.clearTimeout(gTimerRef.current)
+  }
+  const armG = (): void => {
+    gArmedRef.current = true
+    window.clearTimeout(gTimerRef.current)
+    gTimerRef.current = window.setTimeout(disarmG, 1200)
+  }
+  const moveCursor = (dir: 'j' | 'k'): void => {
+    setCardCursor((prev) => cursorStep(visibleRowsRef.current.map((r) => r.id), prev, dir))
+  }
+  // 光标行滚进视口（block:nearest 不翻页——只补必要的滚动量）
+  useEffect(() => {
+    if (cardCursor === null) return
+    const el = rootRef.current?.querySelector(`[data-pending-id="${cardCursor}"]`)
+    el?.scrollIntoView({ block: 'nearest' })
+  }, [cardCursor])
   // 键盘流挂在工作台根（React 合成事件只在焦点落在工作台内时触发——设置卡内嵌态不劫持
   // 宿主页面其他输入；浮层态打开即焦点入壳，`/` 立即可用）。`/` 在可编辑元素里放行（照常输入），
   // Cmd/Ctrl+K 不分焦点一律生效并截断（盖掉浏览器/宿主自己的 K 绑定）
   const onRootKeyDown = (e: { key: string; metaKey: boolean; ctrlKey: boolean; altKey: boolean; target: unknown; preventDefault(): void; stopPropagation(): void }): void => {
     const cmdK = (e.metaKey || e.ctrlKey) && !e.altKey && (e.key === 'k' || e.key === 'K')
-    if (cmdK) { e.preventDefault(); e.stopPropagation(); focusFilter(); return }
+    // 命令面板开着时按键全部就地消化（0.27 功能9）：Esc/Enter/↑↓/Home/End、再次 ⌘K 关闭、
+    // 空 query 数字直达；stopPropagation 同时盖住浮层壳的 document 级 Esc（面板先关、壳不动，
+    // 与过滤框「有字先清空」同契约）。其余字符照常进过滤输入框
+    if (paletteOpen) {
+      if (e.key === 'Escape' || cmdK) { e.preventDefault(); e.stopPropagation(); closePalette(); return }
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
+        e.preventDefault(); e.stopPropagation()
+        setPaletteIndex(paletteMove(paletteIndexSafe, filteredCommands.length, e.key))
+        return
+      }
+      if (e.key === 'Enter') {
+        e.preventDefault(); e.stopPropagation()
+        const cmd = filteredCommands[paletteIndexSafe]
+        if (cmd !== undefined) runPaletteCommand(cmd)
+        return
+      }
+      if (paletteQuery === '' && /^[1-9]$/.test(e.key)) {
+        e.preventDefault(); e.stopPropagation()
+        const cmd = filteredCommands[Number(e.key) - 1]
+        if (cmd !== undefined) runPaletteCommand(cmd)
+        return
+      }
+      return
+    }
+    if (cmdK) { e.preventDefault(); e.stopPropagation(); openPalette(); return }
+    // 键盘语法（0.27 功能10）：G 和弦 / J/K 移卡 / Enter 接管——只在面板关闭时生效，
+    // 可编辑元素一律放行（照常输入）；Enter 另避交互元素（BUTTON/A/role=button 原生优先）
+    const kbEl = e.target as { tagName?: string; isContentEditable?: boolean; closest?: (s: string) => unknown } | null
+    const kbTag = kbEl?.tagName ?? ''
+    const kbEditable = kbTag === 'INPUT' || kbTag === 'TEXTAREA' || kbTag === 'SELECT' || kbEl?.isContentEditable === true
+    if (!e.metaKey && !e.ctrlKey && !e.altKey) {
+      // G 和弦：先试消费（gArmed 时任何键先过和弦表），非和弦键放弃本次和弦后按原语义走
+      if (gArmedRef.current) {
+        disarmG()
+        const chord = gChordView(e.key)
+        if (!kbEditable && chord !== null) {
+          e.preventDefault()
+          e.stopPropagation()
+          setView(chord)
+          return
+        }
+      } else if (!kbEditable && (e.key === 'g' || e.key === 'G')) {
+        armG()
+        return
+      }
+    }
+    if (!kbEditable && view === 'inbox' && !e.metaKey && !e.ctrlKey && !e.altKey && (e.key === 'j' || e.key === 'J' || e.key === 'k' || e.key === 'K')) {
+      moveCursor(e.key === 'j' || e.key === 'J' ? 'j' : 'k')
+      return
+    }
+    if (!kbEditable && view === 'inbox' && !e.metaKey && !e.ctrlKey && !e.altKey && e.key === 'Enter' && cardCursor !== null) {
+      // 光标模式（J/K 之后）Enter 即接管——与「一键取件」按钮同一 takeInbox、同一形参；
+      // 鼠标点击即退出光标模式（根 onClick 清光标），Tab 焦点流不受无光标时的劫持影响
+      const row = visibleRowsRef.current.find((r) => r.id === cardCursor)
+      if (row !== undefined) {
+        e.preventDefault()
+        e.stopPropagation()
+        takeInbox(row)
+        return
+      }
+    }
     if (e.key !== '/' || e.metaKey || e.ctrlKey || e.altKey) return
     const el = e.target as { tagName?: string; isContentEditable?: boolean } | null
     const tag = el?.tagName ?? ''
@@ -3382,12 +3957,15 @@ export function WorkspaceBody({ t, locale, navigate, chrome, sessionId, showHelp
     focusFilter()
   }
   const [clearBusy, setClearBusy] = useState(false)
-  const [notice, setNotice] = useState<string | null>(null)
+  // 操作回执统一横幅（0.27 功能13）：接管/寄存/救生艇/批量/签收/续接的成功与失败
+  // 都从 showNotice 一处出，tone 走三色闭集（ok 绿 / err 红 / warn 黄）；8s 自动消失
+  // 策略不变（NOTICE_TTL_MS）。轮询/开关/导出等非操作面异常仍走 error 横幅，不混口径
+  const [notice, setNotice] = useState<NoticeReceipt | null>(null)
   const noticeTimer = useRef<number | undefined>(undefined)
-  const showNotice = (msg: string): void => {
-    setNotice(msg)
+  const showNotice = (msg: string, tone: NoticeTone = 'ok'): void => {
+    setNotice({ tone, text: msg })
     window.clearTimeout(noticeTimer.current)
-    noticeTimer.current = window.setTimeout(() => setNotice(null), 8000)
+    noticeTimer.current = window.setTimeout(() => setNotice(null), NOTICE_TTL_MS)
   }
   const takeInbox = (p: PendingRow): void => {
     if (takeBusyId !== null) return
@@ -3396,15 +3974,16 @@ export function WorkspaceBody({ t, locale, navigate, chrome, sessionId, showHelp
     // 多卡待取时模型取的就是用户点的那张，不再是「自行挑一张」；
     // 带座位 sessionId：成功响应附全量 state（含 contextHealth）就地采纳，免等 30s 轮询
     const withSeat = sessionId !== undefined && sessionId !== '' ? { sessionId } : {}
-    void post<{ ok: true; sessionId: string; title: string; state?: TakeoverState } | { ok: false; error: string }>('/dsh-takeover/takeover', { mode: 'inbox', reference: p.id, ...withSeat })
+    void post<{ ok: true; sessionId: string; title: string; state?: TakeoverState } | { ok: false; error: string; code?: string }>('/dsh-takeover/takeover', { mode: 'inbox', reference: p.id, ...withSeat })
       .then((r) => {
-        if (!r.ok) throw new Error(r.error)
+        if (!r.ok) throw codedError(r.code, r.error)
         if (r.state !== undefined) { setState(r.state); setError(null) }
         const switched = navigate(r.sessionId)
         showNotice(t(switched ? 'deliveredNoticeNav' : 'deliveredNotice', { title: r.title }))
         return undefined
       })
-      .catch((e: unknown) => setError(e instanceof Error ? e.message : String(e)))
+      // 签收失败同样走统一回执横幅（0.27 功能13）：失败红 + 失败码人话（code 缺席原文随行）
+      .catch((e: unknown) => showNotice(failBannerText(failCodeOf(e), errorMessage(e), lang), 'err'))
       .finally(() => setTakeBusyId(null))
   }
   // 救生艇（lifeboat）：上下文炸了也不经模型把运行态抢出来——POST 直调 host 半的
@@ -3416,25 +3995,28 @@ export function WorkspaceBody({ t, locale, navigate, chrome, sessionId, showHelp
     if (lifeboatBusy || sessionId === undefined || sessionId === '') return
     setLifeboatBusy(true)
     const gen = ++generationRef.current
-    void post<{ ok: true; id: string; detail?: string; synced?: { ok: boolean; detail?: string; error?: string }; state?: TakeoverState } | { ok: false; error: string }>(
+    void post<{ ok: true; id: string; detail?: string; synced?: { ok: boolean; detail?: string; error?: string }; state?: TakeoverState } | { ok: false; error: string; code?: string }>(
       '/dsh-takeover/lifeboat',
       { sessionId, ...(sections !== undefined ? { sections } : {}) },
     )
       .then((r) => {
         if (gen !== generationRef.current) return
-        if (!r.ok) throw new Error(r.error)
+        if (!r.ok) throw codedError(r.code, r.error)
         if (r.state !== undefined) { setState(r.state); setError(null) }
+        // 抢出成功即绿；随卡同步失败是「有产出但要接手」的降级——按待确认黄如实出（不冒充全绿）
+        const syncedOk = r.synced === undefined || r.synced.ok === true
         showNotice(
           t('lifeboatNotice', { id: r.id })
           + (r.synced !== undefined
             ? (r.synced.ok === true ? t('lifeboatSynced') : `；${t('lifeboatSyncFail')}：${r.synced.error ?? ''}`)
             : ''),
+          syncedOk ? 'ok' : 'warn',
         )
         return undefined
       })
       .catch((e: unknown) => {
         if (gen !== generationRef.current) return
-        setError(e instanceof Error ? e.message : String(e))
+        showNotice(failBannerText(failCodeOf(e), errorMessage(e), lang), 'err')
       })
       .finally(() => setLifeboatBusy(false))
   }
@@ -3444,13 +4026,14 @@ export function WorkspaceBody({ t, locale, navigate, chrome, sessionId, showHelp
   const depositDirect = (sections?: HandoffPreviewData['sections']): void => {
     if (depositBusy || sessionId === undefined || sessionId === '') return
     setDepositBusy(true)
-    void post<{ ok: true } | { ok: false; error: string }>('/dsh-takeover/send', { sessionId, target: 'any', lang, ...(sections !== undefined ? { sections } : {}) })
+    void post<{ ok: true } | { ok: false; error: string; code?: string }>('/dsh-takeover/send', { sessionId, target: 'any', lang, ...(sections !== undefined ? { sections } : {}) })
       .then((r) => {
-        if (!r.ok) throw new Error(r.error)
+        if (!r.ok) throw codedError(r.code, r.error)
         showNotice(t('sentNotice'))
         return undefined
       })
-      .catch((e: unknown) => setError(e instanceof Error ? e.message : String(e)))
+      // 寄存失败走统一回执横幅（0.27 功能13）：失败红 + 失败码人话
+      .catch((e: unknown) => showNotice(failBannerText(failCodeOf(e), errorMessage(e), lang), 'err'))
       .finally(() => setDepositBusy(false))
   }
   // 预览-确认控制器：先 POST lifeboat?preview=true 零落盘取六段草稿 + 锚点；
@@ -3481,6 +4064,13 @@ export function WorkspaceBody({ t, locale, navigate, chrome, sessionId, showHelp
       .finally(() => setPreviewBusy(false))
   }
   const openLifeboatPreview = (): void => openPreview('lifeboat')
+  // 占用环点开的处置动作直达（0.27 功能11）：挂载即落对应预览-确认（零落盘，取消零变化）
+  // ——与预警条按钮同一 openPreview 入口；fail-open 契约同预警条：预览端点异常直接走旧动作。
+  // WorkspaceBody 只在浮层打开时挂载，挂载即本轮点环的一次性触发（空依赖有意）
+  useEffect(() => {
+    if (armAction !== 'lifeboat' && armAction !== 'deposit') return
+    openPreview(armAction === 'deposit' ? 'send' : 'lifeboat')
+  }, [])
   const confirmPreview = (sections: HandoffPreviewData['sections']): void => {
     const mode = previewMode
     setPreview(null)
@@ -3495,9 +4085,16 @@ export function WorkspaceBody({ t, locale, navigate, chrome, sessionId, showHelp
     }
     setConfirmClear(false)
     setClearBusy(true)
-    void post<{ ok: true; cleared: number }>('/dsh-takeover/clear-archived', {})
-      .then(() => { reload() })
-      .catch((e: unknown) => { setError(e instanceof Error ? e.message : String(e)) })
+    void post<{ ok: true; cleared: number } | { ok: false; error: string; code?: string }>('/dsh-takeover/clear-archived', {})
+      .then((r) => {
+        if (!r.ok) throw codedError(r.code, r.error)
+        reload()
+        // 批量清空此前成功后没有任何回执（只静默刷新）——0.27 功能13 补齐：成功绿如实报数
+        //（服务端只删 archived/ 下 .md 卡文件，信封等非 .md 附属不在此动作内——文案按实际口径）
+        showNotice(t('clearedNotice', { n: r.cleared }))
+        return undefined
+      })
+      .catch((e: unknown) => { showNotice(failBannerText(failCodeOf(e), errorMessage(e), lang), 'err') })
       .finally(() => { setClearBusy(false) })
   }
   // 忽略一张待取件卡：原样移入 archived/（审计保留，不计消费）——pending 唯一的退出出口
@@ -3538,14 +4135,15 @@ export function WorkspaceBody({ t, locale, navigate, chrome, sessionId, showHelp
   const restoreArchived = (id: string): void => {
     if (restoreBusyId !== null) return
     setRestoreBusyId(id)
-    void post<{ ok: true; moved: number } | { ok: false; error: string }>('/dsh-takeover/restore-archived', { id })
+    void post<{ ok: true; moved: number } | { ok: false; error: string; code?: string }>('/dsh-takeover/restore-archived', { id })
       .then((r) => {
-        if (!r.ok) throw new Error(r.error)
+        if (!r.ok) throw codedError(r.code, r.error)
         showNotice(t('restoredNotice', { id, n: r.moved }))
         reload()
         return undefined
       })
-      .catch((e: unknown) => setError(t('restoreFailed', { error: e instanceof Error ? e.message : String(e) })))
+      // 弃置恢复（续接入口）失败走统一回执横幅（0.27 功能13）：失败红 + 失败码人话
+      .catch((e: unknown) => showNotice(failBannerText(failCodeOf(e), errorMessage(e), lang), 'err'))
       .finally(() => setRestoreBusyId(null))
   }
   // 「含正文」检索（0.26 triage 接线）：勾选且查询词非空时打服务端全文检索
@@ -3637,6 +4235,39 @@ export function WorkspaceBody({ t, locale, navigate, chrome, sessionId, showHelp
       setError(e instanceof Error ? e.message : String(e))
     }
   }
+  // ---- 命令面板命令表（0.27 功能9）：动作与按钮共用同一 handler，不分叉——
+  //   五视图切换 = 导航轨按钮同一 setView；一键接管 = ForeignBrowser 行钮注册的同一
+  //   runTakeover 闭包（先切到浏览器视图让预检门/回执可见）；导出 = 导出菜单同一函数；
+  //   设置 = 设置卡内嵌时 Panel 传入的入口（浮层无把手时命令如实缺席）。
+  //   hint 按最终序号给（1..9，面板打开且未输入时数字直达）----
+  const paletteCommandsRaw: Array<Omit<PaletteCommand, 'hint'>> = [
+    { id: 'view-inbox', label: t('navInbox'), keywords: 'inbox 收件箱 取件 过滤', run: () => setView('inbox') },
+    { id: 'view-browse', label: t('navBrowser'), keywords: 'browse sessions 会话 浏览器', run: () => setView('browse') },
+    { id: 'view-send', label: t('sendTitle'), keywords: 'send handoff deposit 交接 寄存', run: () => setView('send') },
+    { id: 'view-memory', label: t('memoryTitle'), keywords: 'memory 记忆 快照', run: () => setView('memory') },
+    { id: 'view-guide', label: t('navGuide'), keywords: 'guide help 指南 帮助 faq', run: () => setView('guide') },
+    ...(takeoverCommand !== null ? [{
+      id: 'takeover',
+      label: t('cmdTakeover'),
+      keywords: t('cmdTakeoverKeywords'),
+      run: () => { setView('browse'); takeoverCommand() },
+    }] : []),
+    { id: 'export-all', label: t('exportAll'), keywords: 'export md 全部 导出', run: () => exportAll() },
+    { id: 'export-html', label: t('exportHtml'), keywords: 'export html report 导出 报告', run: () => exportHtmlReport() },
+    ...(onOpenSettings !== undefined ? [{
+      id: 'settings',
+      label: t('cmdSettings'),
+      keywords: t('cmdSettingsKeywords'),
+      run: () => { onOpenSettings() },
+    }] : []),
+  ]
+  const paletteCommands: PaletteCommand[] = paletteCommandsRaw.map((c, i) => ({ ...c, hint: String(i + 1) }))
+  const filteredCommands = filterCommands(paletteCommands, paletteQuery)
+  const paletteIndexSafe = Math.min(paletteIndex, Math.max(filteredCommands.length - 1, 0))
+  const runPaletteCommand = (cmd: PaletteCommand): void => {
+    closePalette()
+    cmd.run()
+  }
   // ---- 导航轨数据：待取件数 / 默认前置家会话数（与 ForeignBrowser bare+active 自动前置规则同口径：
   //      会话最多的可用家；浏览器内换家是其私有状态，轨徽标不跟随——title 里如实披露口径） ----
   const pendingCount = state?.pending.length ?? 0
@@ -3679,6 +4310,8 @@ export function WorkspaceBody({ t, locale, navigate, chrome, sessionId, showHelp
     // 指南视图按需渲染，但轨上的按钮常驻——同步查到即可聚焦
     railRef.current?.querySelector<HTMLElement>(`[data-view="${next}"]`)?.focus()
   }
+  // 键盘语法（0.27 功能10）：每项旁标 G 和弦键位（菜单旁标快捷键；速查表在指南视图）
+  const navKeys: Record<WorkView, string> = { inbox: 'G I', browse: 'G B', send: 'G H', memory: 'G M', guide: 'G ?' }
   const navButton = (item: NavItem): ReturnType<typeof createElement> =>
     createElement('button', {
       key: item.k,
@@ -3697,6 +4330,7 @@ export function WorkspaceBody({ t, locale, navigate, chrome, sessionId, showHelp
       item.alert !== undefined
         ? createElement('span', { className: `tk-badge ${item.alert.level === 'critical' ? 'tk-badge-err' : 'tk-badge-warn'}`, title: item.alert.title }, item.alert.text)
         : null,
+      createElement('span', { className: 'tk-navkey', 'aria-hidden': true }, navKeys[item.k]),
     )
 
   // ---- 视图头（15px 标题 + 一句副标 + 视图级动作）与视图壳（hidden 视图 display:none + hidden 属性）----
@@ -3712,14 +4346,18 @@ export function WorkspaceBody({ t, locale, navigate, chrome, sessionId, showHelp
   // 横幅/引导条只渲染一份：挂在当前视图头下（头部常驻，视图体内滚）
   const stripNodes: Node[] = [
     error !== null ? createElement('div', { key: 'err', className: 'bt-banner bt-banner-err' }, error) : null,
-    notice !== null ? createElement('div', { key: 'notice', className: 'bt-banner bt-banner-info' }, notice) : null,
+    // 操作回执统一横幅（0.27 功能13）：三色闭集类名随 tone 落 --tk-* token；role=status
+    // 让读屏播报且给测试一个与旧错误横幅（bt-banner-err 无 role）可区分的断言锚点
+    notice !== null
+      ? createElement('div', { key: 'notice', className: `bt-banner bt-banner-${notice.tone}`, role: 'status' }, notice.text)
+      : null,
     // 上下文预警条（0.26 集成接线 §5.3）：warn/critical 才出——依据如实引用探针 basis
     // 与触发器，动作按钮 POST 既有端点（critical→救生艇 /dsh-takeover/lifeboat，
     // warn→寄存 /dsh-takeover/send）；无座位挂载只有文字没有按钮
     ctxHealth !== null && (ctxHealth.level === 'warn' || ctxHealth.level === 'critical')
       ? createElement('div', {
           key: 'ctx',
-          className: `bt-banner${ctxHealth.level === 'critical' ? ' bt-banner-err' : ' bt-banner-info'}`,
+          className: `bt-banner${ctxHealth.level === 'critical' ? ' bt-banner-err' : ' bt-banner-warn'}`,
           style: { display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' },
         },
           createElement('span', { style: { flex: '1 1 220px', minWidth: 0 } },
@@ -3766,6 +4404,32 @@ export function WorkspaceBody({ t, locale, navigate, chrome, sessionId, showHelp
           createElement('span', { style: { fontSize: 11, color: 'var(--tk-mut)' } },
             v3Decision.recommendHandoff ? t('contextStripDepositTitle') : t('contextStripLifeboatTitle'),
           ),
+        )
+      : null,
+    // 0.3 旗舰3 恢复卡块（decision 响应附带的 recovery）：预警态/取件异常时呈现可操作
+    // 恢复步骤（clone/checkout/apply/test——blocked 步骤标注，不隐藏）。步骤与命令串是
+    // 服务端数据非指令，本面板只展示不执行；卡缺席/规整失败 → v3Recovery=null → 零渲染。
+    v3Recovery !== null
+      ? createElement('div', {
+          key: 'v3recovery',
+          className: 'bt-banner bt-banner-info',
+          style: { display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' },
+          'data-v3': 'recovery',
+          'data-trigger': v3Recovery.trigger,
+        },
+          createElement('span', { style: { fontWeight: 600, flex: '1 1 200px', minWidth: 0 } },
+            `${t('recoveryCardLead')} ${v3Recovery.basis}`,
+          ),
+          v3Recovery.steps.length > 0
+            ? createElement('span', { style: { fontSize: 11, color: 'var(--tk-mut)' } },
+                v3Recovery.steps
+                  .map((s) => `${s.title}${s.blocked ? `（${t('recoveryCardBlocked')}）` : ''}${s.action !== undefined ? `：${s.action}` : ''}`)
+                  .join(' → '))
+            : null,
+          v3Recovery.unknowns.length > 0
+            ? createElement('span', { style: { fontSize: 11, color: 'var(--tk-mut)' } },
+                `${t('recoveryCardUnknowns')}：${v3Recovery.unknowns.join('；')}`)
+            : null,
         )
       : null,
     // 新手三步引导条（仅浮层挂载；「知道了」后 localStorage 记住不再出现）
@@ -3964,6 +4628,9 @@ export function WorkspaceBody({ t, locale, navigate, chrome, sessionId, showHelp
           pins: state.pins ?? [],
           onPin: pin,
           onUnpin: unpin,
+          // 键盘语法（0.27 功能10）：光标 id 下传（选中环 + 取件钮 ↵ 提示），可见行序上报
+          cursorId: view === 'inbox' ? cardCursor : null,
+          onVisibleRows,
           pinBusyId,
           includeBody,
           onToggleIncludeBody: () => setIncludeBody((v) => !v),
@@ -3984,11 +4651,21 @@ export function WorkspaceBody({ t, locale, navigate, chrome, sessionId, showHelp
     createElement(InboxHistory, { t, lang, archivedCount, onRestore: restoreArchived, restoreBusyId, onJump: jumpToCard }),
     // 接力总账（0.26 第三波接线）：懒加载 GET state?ledger=1 三源翻账——链/僵尸/闭集计数
     createElement(RelayLedgerBlock, { t, lang, onJump: jumpToCard }),
+    // 团队与设备签收（0.3-S1 接线）：懒加载 v3/team + v3/devices 真实台账——worker 状态卡
+    // 与设备签收四分组只读呈现（不造编排内核、不做推送网关、无任何写侧动作）
+    createElement(TeamDeviceBlock, { t, lang }),
     // 总线体检明细（0.26 doctor 接线）：有发现才渲染，issues 按严重度分级展示
     doctor !== undefined && doctorIssues.length > 0 ? createElement(DoctorBlock, { doctor, t }) : null,
   ]
 
-  return createElement('div', { className: `bt-panel${bounded === true ? ' bt-bounded' : ''}`, style: themeVars(true), ref: rootRef, onKeyDown: onRootKeyDown },
+  return createElement('div', {
+    className: `bt-panel${bounded === true ? ' bt-bounded' : ''}`,
+    style: themeVars(true),
+    ref: rootRef,
+    onKeyDown: onRootKeyDown,
+    // 鼠标点击即退出键盘光标模式（0.27 功能10）：光标是键盘流的状态，回到鼠标即清
+    onClick: () => { setCardCursor(null) },
+  },
     createElement('style', null, CSS),
 
     // 右侧栏挂载时的 slim 头卡：标识 + 手动刷新（设置卡内嵌时头卡由 Panel 提供）
@@ -4022,6 +4699,7 @@ export function WorkspaceBody({ t, locale, navigate, chrome, sessionId, showHelp
           },
             createElement('span', { className: 'tk-ic', 'aria-hidden': true, dangerouslySetInnerHTML: { __html: HELP_SVG } }),
             createElement('span', { className: 'tk-navlabel' }, t('navGuide')),
+            createElement('span', { className: 'tk-navkey', 'aria-hidden': true }, 'G ?'),
           ),
           createElement('div', { className: 'tk-ver', title: t('versionTitle') }, `dsh-takeover ${PANEL_VERSION}`),
         ),
@@ -4030,10 +4708,10 @@ export function WorkspaceBody({ t, locale, navigate, chrome, sessionId, showHelp
         section('inbox', t('inboxTitle'), t('viewInboxSub', { n: state?.pending.length ?? '…' }), inboxActions, inboxBody),
         // 浏览窗格 bare+active 自动前置会话最多的可用家（内容默认可见，空态从此不存在）
         section('browse', t('browserTitle'), t('browserHint'), [], [
-          createElement(ForeignBrowser, { state, t, lang, onError: (msg) => setError(msg), onNotice: showNotice, navigate, bare: true, active: view === 'browse' }),
+          createElement(ForeignBrowser, { state, t, lang, onError: (msg) => setError(msg), onNotice: showNotice, navigate, bare: true, active: view === 'browse', registerTakeoverCommand }),
         ]),
         section('send', t('sendTitle'), sessionId !== undefined && sessionId !== '' ? t('sendHint') : t('sendHintCopy'), [], [
-          createElement(SendCard, { sessionId, t, lang, onError: (msg) => setError(msg), onNotice: showNotice, bare: true }),
+          createElement(SendCard, { sessionId, t, lang, onNotice: showNotice, bare: true }),
         ]),
         section('memory', t('memoryTitle'), t('viewMemorySub'), [], [
           createElement(MemoryCard, { t, lang, onError: (msg) => setError(msg), onNotice: showNotice, onPushed: reload, bare: true, defaultOpen: true, active: view === 'memory' }),
@@ -4044,6 +4722,39 @@ export function WorkspaceBody({ t, locale, navigate, chrome, sessionId, showHelp
           : null,
       ),
     ),
+    // 0.27 功能9：命令面板（Ctrl/⌘+K 前门）——mask 点击即关；条目 role=option +
+    // aria-selected 供断言与读屏，动作与按钮共用同一 handler
+    paletteOpen
+      ? createElement('div', { key: 'palette' },
+          createElement('div', { className: 'tk-palette-mask', 'data-bt-palette-mask': '1', onClick: closePalette }),
+          createElement('div', { className: 'tk-palette', role: 'dialog', 'aria-modal': true, 'aria-label': t('paletteTitle'), 'data-bt-palette': '1' },
+            createElement('input', {
+              ref: paletteInputRef,
+              className: 'tk-palette-input',
+              type: 'text',
+              value: paletteQuery,
+              placeholder: t('palettePlaceholder'),
+              'aria-label': t('paletteTitle'),
+              onChange: (e: { target: { value: string } }) => { setPaletteQuery(e.target.value); setPaletteIndex(0) },
+            }),
+            filteredCommands.length > 0
+              ? createElement('div', { className: 'tk-palette-list', role: 'listbox', 'aria-label': t('paletteTitle') },
+                  ...filteredCommands.map((c, i) => createElement('button', {
+                    key: c.id,
+                    type: 'button',
+                    className: 'tk-palette-item',
+                    role: 'option',
+                    'aria-selected': i === paletteIndexSafe,
+                    onClick: () => { runPaletteCommand(c) },
+                  },
+                    createElement('span', null, c.label),
+                    createElement('span', { className: 'tk-palette-key' }, c.hint),
+                  )),
+                )
+              : createElement('div', { className: 'tk-palette-empty' }, t('paletteEmpty')),
+          ),
+        )
+      : null,
     // 0.27 功能1：交接预览-确认模态。取消只关壳不动状态；确认才把六段落 pending
     preview !== null
       ? createElement('div', { className: 'bt-hp-mask', 'data-bt-preview-mask': '1', onClick: () => setPreview(null) })
@@ -4073,6 +4784,63 @@ export function WorkspaceBody({ t, locale, navigate, chrome, sessionId, showHelp
  * 浮层几何按按钮实际位置现算（fixed + 视口夹取）：矮窗限高到按钮上缘以上空间
  * （不够放就改朝下），窄窗左缘夹进视口——不再顶出屏幕外、不再钻进侧栏底下。
  * sessionId 由宿主座位注入（session 级座位的标准参数；交接出去一键用，缺席降级复制路径）。 */
+/** 占用环轮询节奏（0.27 功能11）：与工作台主轮询同档 30s——环是常驻面，不开壳也要活着 */
+const RING_POLL_MS = 30_000
+
+/** 常驻占用环（0.27 功能11）：ComposerChip 旁 28px 环——数据来自 GET /state?sessionId=
+ * 的 state.contextHealth（复用 contextHealthOf 防御式读取），30s 轻量轮询；探测缺席/
+ * 坏数据/level unknown/无 ratio 一律不渲染（fail-open 诚实降级，绝不编占用）；无座位
+ * 时整个组件不挂载。点环 = 展开工作台并落 contextHealth.action 处置动作（lifeboat/
+ * deposit，与预警条按钮同一 openPreview 入口）。颜色只走 --tk-* token（阈值与 host 半
+ * contexthealth.ts 的 0.7/0.85 同源）。 */
+function OccupancyRing({ t, lang, sessionId, onOpenWith }: {
+  t: Translate
+  lang: Lang
+  sessionId: string
+  onOpenWith: (action: 'lifeboat' | 'deposit') => void
+}): ReturnType<typeof createElement> | null {
+  void lang
+  const [health, setHealth] = useState<ContextHealthView | null>(null)
+  useEffect(() => {
+    let alive = true
+    const poll = (): void => {
+      void getJson<TakeoverState>(`/dsh-takeover/state?sessionId=${encodeURIComponent(sessionId)}`)
+        .then((s) => { if (alive) setHealth(contextHealthOf(s)) })
+        .catch(() => { if (alive) setHealth(null) })
+    }
+    poll()
+    const timer = window.setInterval(poll, RING_POLL_MS)
+    return () => { alive = false; window.clearInterval(timer) }
+  }, [sessionId])
+  // 降级闭集：探测缺席（老宿主）/坏数据/level unknown（两源都不可得）/ratio 缺席 → 不渲染
+  if (health === null || health.ratio === undefined || health.level === 'unknown') return null
+  const pct = ringArcPct(health.ratio)
+  const tone = ringToneOf(health.ratio)
+  const stroke = tone === 'critical' ? 'var(--tk-err)' : tone === 'warn' ? 'var(--tk-warn)' : 'var(--tk-dim)'
+  const radius = 11
+  const circ = 2 * Math.PI * radius
+  const pctText = String(Math.round(health.ratio * 100))
+  return createElement('button', {
+    className: 'tk-orb',
+    'data-ring-tone': tone,
+    // 壳与面板 <style> 作用域之外：--tk-* token 就地展开（同一份 TK_TOKENS，不另写色值）
+    style: { ...TK_TOKENS },
+    onClick: () => { onOpenWith(health.action ?? (tone === 'critical' ? 'lifeboat' : 'deposit')) },
+    title: t('orbTitle', { n: pctText }),
+    'aria-label': t('orbTitle', { n: pctText }),
+  },
+    createElement('svg', { width: 28, height: 28, viewBox: '0 0 28 28', 'aria-hidden': true },
+      createElement('circle', { cx: 14, cy: 14, r: radius, fill: 'none', strokeWidth: 3, style: { stroke: 'var(--tk-line-2)' } }),
+      createElement('circle', {
+        cx: 14, cy: 14, r: radius, fill: 'none', strokeWidth: 3,
+        strokeDasharray: `${(circ * pct).toFixed(2)} ${circ.toFixed(2)}`,
+        strokeLinecap: 'round', transform: 'rotate(-90 14 14)',
+        style: { stroke, transition: 'stroke-dasharray .3s cubic-bezier(.4,0,.2,1), stroke .3s cubic-bezier(.4,0,.2,1)' },
+      }),
+    ),
+  )
+}
+
 export function ComposerChip({ t, locale, navigate, sessionId }: {
   t: Translate
   locale: LocaleRuntime | undefined
@@ -4081,6 +4849,10 @@ export function ComposerChip({ t, locale, navigate, sessionId }: {
 }): ReturnType<typeof createElement> {
   useLocaleSync(locale)
   const [open, setOpen] = useState(false)
+  // 占用环点开的处置动作（0.27 功能11）：ring 点击时暂存，WorkspaceBody 挂载即落对应
+  // 预览-确认；普通 chip 开壳与所有关壳路径清掉——动作只由点环那次打开携带
+  const [armAction, setArmAction] = useState<'lifeboat' | 'deposit' | null>(null)
+  const closeChip = (): void => { setOpen(false); setArmAction(null) }
   const chipRef = useRef<HTMLButtonElement | null>(null)
   const dialogRef = useRef<HTMLDivElement | null>(null)
   // 浮层定位（0.4.3 起为视口居中模态）：不再锚定 chip——用户明确要「居中」，
@@ -4124,7 +4896,7 @@ export function ComposerChip({ t, locale, navigate, sessionId }: {
       if (e.key === 'Escape') {
         if (e.defaultPrevented) return // 过滤框有字时先清空（WorkspaceBody 已截断），不关壳
         e.preventDefault()
-        setOpen(false)
+        closeChip()
         return
       }
       if (e.key !== 'Tab') return
@@ -4147,7 +4919,7 @@ export function ComposerChip({ t, locale, navigate, sessionId }: {
       chipRef.current?.focus()
     }
   }, [open])
-  return createElement('div', { style: { position: 'relative', display: 'inline-flex' } },
+  return createElement('div', { style: { position: 'relative', display: 'inline-flex', alignItems: 'center', gap: 6 } },
     // ghost 样式对齐宿主 composer 原生控件（无边框/次级标签色/悬停浅底），
     // 颜色直接吃宿主 dsw alias 变量；<style> 就地注入——chip 挂载点在
     // WorkspaceBody 之外，收起态没有面板的 style 块可用
@@ -4155,13 +4927,30 @@ export function ComposerChip({ t, locale, navigate, sessionId }: {
       + 'color:var(--dsw-alias-label-secondary,inherit);border:none;cursor:pointer;font-size:13px;font-family:inherit;'
       + 'padding:5px 8px;border-radius:8px;transition:background-color .1s;line-height:1}'
       + '.bt-chip:hover,.bt-chip[data-open="true"]{background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.14))}'
-      + '.bt-chip svg{width:13px;height:13px;display:block}'),
+      + '.bt-chip svg{width:13px;height:13px;display:block}'
+      // 占用环（0.27 功能11）：28px 环常驻 chip 旁；色只走 --tk-*（token 由按钮行内
+      // TK_TOKENS 就地展开——同一份定义，不另写色值）
+      + '.tk-orb{width:28px;height:28px;border:0;padding:0;background:transparent;cursor:pointer;'
+      + 'display:inline-flex;align-items:center;justify-content:center;border-radius:999px;flex:none}'
+      + '.tk-orb:hover{background:var(--tk-a-soft)}'
+      + '.tk-orb svg{display:block}'),
+    // 占用环（0.27 功能11）：无座位不挂载；有座位时 30s 轻量轮询 /state?sessionId=
+    sessionId !== undefined && sessionId !== ''
+      ? createElement(OccupancyRing, {
+          t, lang: langOf(locale), sessionId,
+          onOpenWith: (action) => {
+            setArmAction(action)
+            measure() // 打开瞬间先量好几何，首帧就位（与 chip 同法）
+            setOpen(true)
+          },
+        })
+      : null,
     createElement('button', {
       className: 'bt-chip',
       'data-open': String(open),
       ref: chipRef,
       onClick: () => {
-        if (!open) measure() // 打开瞬间先量好几何，首帧就位（避免闪到旧位置）
+        if (!open) { setArmAction(null); measure() } // 普通开壳不带处置动作；先量几何首帧就位
         setOpen((v) => !v)
       },
       title: t('sidebarTabDesc'),
@@ -4174,7 +4963,7 @@ export function ComposerChip({ t, locale, navigate, sessionId }: {
     ),
     open ? createElement('div', {
       style: { position: 'fixed', inset: 0, zIndex: 9998, background: 'rgba(0,0,0,.32)' },
-      onClick: () => setOpen(false),
+      onClick: closeChip,
     }) : null,
     open ? createElement('div', {
       ref: dialogRef,
@@ -4211,7 +5000,7 @@ export function ComposerChip({ t, locale, navigate, sessionId }: {
       createElement('button', {
         className: 'tk-close',
         type: 'button',
-        onClick: () => setOpen(false),
+        onClick: closeChip,
         'aria-label': 'close',
         title: t('closeBtn'),
       }, '✕'),
@@ -4220,7 +5009,7 @@ export function ComposerChip({ t, locale, navigate, sessionId }: {
         // 这层包装是壳与 bt-bounded 之间的 flex 中继：不给 flex:1/minHeight:0 的话
         // 默认 min-height:auto 挡住收缩链，bt-bounded 撑到内容高，视图体内滚失效（真机实测）
         children: createElement('div', { style: { display: 'flex', flexDirection: 'column', flex: '1 1 auto', minHeight: 0, overflow: 'hidden' } },
-          createElement(WorkspaceBody, { t, locale, navigate, chrome: false, sessionId, bounded: true }),
+          createElement(WorkspaceBody, { t, locale, navigate, chrome: false, sessionId, bounded: true, armAction }),
         ),
       }),
     ) : null,
@@ -4503,6 +5292,18 @@ export function Panel({ t, locale, navigate, slim }: { t: Translate; locale: Loc
         createElement('div', { className: 'tk-sem' },
           createElement('p', null, t('noteBody')),
           createElement('p', null, t('noteBodyPending')),
+          // 0.27 功能12：概念渐进披露——四态/tombstone/T8/三态裁决的二级「为什么这么标」
+          // 收进 details（默认收起）；首屏 DOM 不出现这些术语（守卫断言见 progressive-disclosure
+          // spec），解释口径与 README 逐句一致（词典键注释附 README 对应节）
+          createElement('details', { className: 'bt-note', style: { marginTop: 8 } },
+            createElement('summary', null, t('semWhyTitle')),
+            createElement('div', { className: 'bt-note-body' },
+              createElement('p', null, t('semWhyStates')),
+              createElement('p', null, t('semWhyVerdict')),
+              createElement('p', null, t('semWhyTombstone')),
+              createElement('p', null, t('semWhyT8')),
+            ),
+          ),
         ),
       ),
       // 换机（0.2.0）：卡同步状态一目了然 + 仓库地址启用 + 立即同步
@@ -4521,7 +5322,11 @@ export function Panel({ t, locale, navigate, slim }: { t: Translate; locale: Loc
       ? createElement('div', { className: 'bt-card' },
           createElement('div', { className: 'bt-sub' }, t('settingsPointer')),
         )
-      : createElement(WorkspaceBody, { t, locale, navigate, chrome: false }),
+      : createElement(WorkspaceBody, {
+          t, locale, navigate, chrome: false,
+          // 命令面板「打开设置」（0.27 功能9）：内嵌时设置卡就在本卡——回到速览页签并滚到卡头
+          onOpenSettings: () => { setTab('cmds'); panelRef.current?.scrollIntoView({ block: 'start' }) },
+        }),
 
     // 新手帮助 / FAQ（头行 [?] 按钮切换，默认隐藏不占行）
     showHelp ? createElement(HelpCard, { t }) : null,

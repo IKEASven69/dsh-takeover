@@ -16,6 +16,11 @@
  *   产出的 JSON 可直接喂 sha256；字段插入顺序不影响结果。
  * - **适配器是桩**：fromClaudeCode / fromCodex / fromDsh / toDsh 只做结构性字段映射，
  *   返回值一律 `verified:false` + notes「未实机验证」；没有实机样本就不冒充完整适配。
+ * - **P1 语义字段（0.3 PLAN §四）只加字段不改协议**：trust/validUntil/evidence（信任与时效）、
+ *   returnTo/accepts/returns/priority/timeout（跨 agent 通信）、browserScene（浏览器现场，
+ *   红线：不存 cookie、不驱动浏览器）、governance（记忆治理签收策略）全部走 extras 通道；
+ *   解析端（parseTrustMeta 等四入口）对字段缺席返回 meta=undefined——旧卡零破坏；
+ *   conformance 对字段缺席零新增违规；白名单外的键如实丢弃并标注，凭据形态键红线剥离。
  *
  * 集成面（本模块不改任何现有文件；主代理负责接线）：
  * ```
@@ -47,6 +52,49 @@ export type AnchorKind = (typeof ANCHOR_KINDS)[number]
 export const SIGNATURE_ALGORITHMS = ['sha256'] as const
 export type SignatureAlgorithm = (typeof SIGNATURE_ALGORITHMS)[number]
 
+/** 信任态闭集（PLAN-0.3 P1a；与 memory-drift.ts TRUSTS 同值同序——两模块各自立约不互依赖） */
+export const TRUST_LEVELS = ['candidate', 'verified', 'disputed', 'superseded'] as const
+export type TrustLevel = (typeof TRUST_LEVELS)[number]
+
+/** 跨 agent 优先级闭集（PLAN-0.3 P1b；自由字符串也可承载，闭集外由 conformance 如实标违规） */
+export const AGENT_PRIORITIES = ['low', 'normal', 'high', 'urgent'] as const
+export type AgentPriority = (typeof AGENT_PRIORITIES)[number]
+
+/** 浏览器登录门置信度闭集（PLAN-0.3 P1c：certain=确证 / likely=很可能；只有两档，没有「猜测档」） */
+export const BROWSER_GATE_CONFIDENCES = ['certain', 'likely'] as const
+export type BrowserGateConfidence = (typeof BROWSER_GATE_CONFIDENCES)[number]
+
+/**
+ * P1 语义字段的 extras 键名（单一出处：生产端 / 解析端 / conformance / absorb 闸四方共用）。
+ * 铁律：只加字段不改协议——全部字段走 extras 通道，handoff: 1 卡面语义零变化；
+ * 读侧对未知字段零破坏（缺字段 = 沿用既有行为，绝不因新字段缺席而拒绝旧卡）。
+ */
+export const SEMANTIC_EXTRA_KEYS = {
+  /** P1a 信任态（TRUST_LEVELS 闭集） */
+  trust: 'trust',
+  /** P1a 有效期（ISO8601 串或 epoch 毫秒数；与 reply.ts deriveCardStatus 的读法一致） */
+  validUntil: 'validUntil',
+  /** P1a 证据/出处清单（string[]） */
+  evidence: 'evidence',
+  /** P1b 回传指针（回灌投递目标） */
+  returnTo: 'returnTo',
+  /** P1b 本卡载荷期望的 schema 引用 */
+  accepts: 'accepts',
+  /** P1b 回灌将携带的 schema 引用 */
+  returns: 'returns',
+  /** P1b 优先级（AGENT_PRIORITIES 闭集） */
+  priority: 'priority',
+  /** P1b 超时（毫秒，正数） */
+  timeout: 'timeout',
+  /** P1c 浏览器现场元数据（BrowserSceneV1；红线：不存 cookie、不驱动浏览器） */
+  browserScene: 'browserScene',
+  /** P1d 记忆治理签收策略（MemoryGovernanceV1；只做签收策略字段，不建新存储） */
+  governance: 'governance',
+} as const
+
+/** browserScene / governance 的红线键形态：命中即剥离并标注（值绝不回显——不传播凭据） */
+const RED_LINE_KEY_TEST = /cookie|session[-_]?token|auth(?:orization)?|bearer|password|passwd|secret|api[-_]?key/i
+
 /** 六段卡段名（顺序固定，diff / 序列化 / 适配器共用） */
 export const SECTION_KEYS = ['goal', 'files', 'done', 'remaining', 'stopped', 'warnings'] as const
 export type SectionKey = (typeof SECTION_KEYS)[number]
@@ -70,6 +118,19 @@ export const HANDOFF_LIMITS = {
   structuredKey: 64,
   structuredEntries: 100,
   structuredDepth: 6,
+  // ── P1 语义字段上限（conformance 与解析消毒共用单一出处）──
+  trust: 32,
+  validUntil: 64,
+  evidenceItems: 32,
+  evidenceItem: 500,
+  returnTo: 300,
+  schemaRef: 200,
+  priority: 16,
+  browserSites: 50,
+  site: 300,
+  handbackNote: 300,
+  governanceString: 200,
+  governanceSources: 50,
 } as const
 
 // --------------------------------------------------------------------------- 数据结构（结构型，不强依赖其他模块）
@@ -103,6 +164,67 @@ export interface HandoffSignatureV1 {
   algorithm: string
   value: string
   signedAt?: string
+}
+
+// --------------------------------------------------------------------------- P1 语义字段（全部走 extras，只加字段不改协议）
+
+/** P1a 信任与时效（extras.trust / validUntil / evidence 的规范形态；闭集见 TRUST_LEVELS）。
+ * 三字段彼此独立：只盖章 trust 不带时效、只带时效不盖章都合法；全缺席 = 旧卡零破坏。 */
+export interface TrustMetaV1 {
+  /** 信任态闭集值（TRUST_LEVELS）；解析端保留原值，闭集外由 conformance / absorb 闸如实拒绝 */
+  trust: string
+  /** ISO8601 串或 epoch 毫秒数；解析不出 = 无时效（不瞎判，与 reply.ts parseTimeMs 同口径） */
+  validUntil?: string | number
+  /** 证据/出处清单（单行净化，条数封顶） */
+  evidence?: string[]
+}
+
+/** P1b 跨 agent 通信元数据（returnTo / accepts / returns / priority / timeout）。
+ * 这些字段描述「卡是给谁的、回什么、多急、等多久」——纯描述性元数据，解析端不据此做路由。 */
+export interface AgentCommMetaV1 {
+  /** 回传指针：回灌投递目标（agent / 会话 / 读取器地址，出卡方自述形态） */
+  returnTo?: string
+  /** 本卡载荷期望的 schema 引用（如 'handoff.reply.v1'） */
+  accepts?: string
+  /** 回灌将携带的 schema 引用 */
+  returns?: string
+  /** 优先级闭集值（AGENT_PRIORITIES）；闭集外保留原值由 conformance 如实标违规 */
+  priority?: string
+  /** 超时（毫秒，正数） */
+  timeout?: number
+}
+
+/** P1c 登录门站点条目：站点 + 置信度 + 交回备注（红线：不存 cookie、不驱动浏览器——
+ * 解析端只认白名单字段，cookie/凭据形态键一律剥离并标注，值绝不回显） */
+export interface BrowserSceneSiteV1 {
+  /** 站点名（域名或人类可读标识） */
+  site: string
+  /** 置信度闭集值（BROWSER_GATE_CONFIDENCES） */
+  confidence: string
+  /** 交回备注（人接管时需要知道什么） */
+  handbackNote?: string
+}
+
+/** P1c 浏览器现场元数据（extras.browserScene）：只记登录门事实，不携带任何登录态本体 */
+export interface BrowserSceneV1 {
+  sites: BrowserSceneSiteV1[]
+  /** 场景级备注（可选） */
+  note?: string
+}
+
+/** P1d 记忆治理签收策略（extras.governance）：contributor/consumer 分离、
+ * reviewBeforeInject、版本+来源可审计——只做签收策略字段与 absorb 过滤，不建新存储 */
+export interface MemoryGovernanceV1 {
+  /** 产出方（谁贡献的这份记忆） */
+  contributor?: string
+  /** 预期消费方（''/'any'/'*' 缺席 = 不限）；absorb 闸按此过滤目标不符的卡 */
+  consumer?: string
+  /** true = 注入前须人工复核（absorb 拒绝机器直落，原因如实回显） */
+  reviewBeforeInject?: boolean
+  /** 版本标记（生产端如实填写，如快照时刻 ISO；不做版本推导） */
+  memoryVersion?: string
+  /** 来源清单（可审计的来源路径/标识） */
+  sources?: string[]
 }
 
 /** 开放交接卡 v1。version 规范值为 '1.0'；老卡降级时为 'legacy'（见 parseHandoffCard）。 */
@@ -489,10 +611,436 @@ export function parseHandoffCard(raw: unknown): HandoffParseResult {
   }
 }
 
+// --------------------------------------------------------------------------- P1 语义字段解析（extras → 规范形态，读侧零破坏）
+
+export interface SemanticParseOk<T> {
+  ok: true
+  /** undefined = 字段全缺席（旧卡常态：零破坏，沿用既有行为） */
+  meta: T | undefined
+  /** 逐项如实标注：类型不符丢弃 / 红线键剥离 / 超限截断（绝不伪造规范值） */
+  issues: string[]
+}
+export type SemanticParseResult<T> = SemanticParseOk<T> | { ok: false; error: string }
+
+/** 有界字符串数组消毒：非字符串项丢弃、逐条单行净化、条数封顶（附注不省略） */
+function sanitizeStringList(raw: unknown, maxItems: number, maxChars: number, notes: string[], label: string): string[] {
+  if (!Array.isArray(raw)) {
+    addNote(notes, `字段 ${label} 非数组，已丢弃（未伪造）`)
+    return []
+  }
+  const list = raw.slice(0, maxItems)
+  if (raw.length > maxItems) addNote(notes, `字段 ${label} 超过 ${maxItems} 项，已截断`)
+  const out: string[] = []
+  for (let i = 0; i < list.length; i++) {
+    const item = list[i]
+    if (typeof item !== 'string') {
+      addNote(notes, `字段 ${label}[${i}] 非字符串，已丢弃（未伪造）`)
+      continue
+    }
+    const clean = sanitizeScalar(item, maxChars, notes, `${label}[${i}]`)
+    if (clean !== '') out.push(clean)
+  }
+  return out
+}
+
+/**
+ * P1a 信任与时效解析：extras.trust / validUntil / evidence → TrustMetaV1。
+ * - trust：字符串原样保留（闭集判定归 conformance 与 absorb 闸——解析端不冒充核验）；
+ * - validUntil：ISO 串或 epoch 毫秒数原样保留，其余类型丢弃并标注；
+ * - evidence：有界字符串数组消毒。
+ * fail-open：入口非对象 ok:false；字段缺席 = meta undefined（旧卡零破坏）。
+ */
+export function parseTrustMeta(extras: unknown): SemanticParseResult<TrustMetaV1> {
+  try {
+    if (!isRecord(extras)) return { ok: false, error: '信任与时效解析失败：输入不是对象' }
+    const issues: string[] = []
+    const add = (m: string): void => addNote(issues, m)
+    let trust: string | undefined
+    if (extras[SEMANTIC_EXTRA_KEYS.trust] !== undefined && extras[SEMANTIC_EXTRA_KEYS.trust] !== null) {
+      if (typeof extras[SEMANTIC_EXTRA_KEYS.trust] === 'string') {
+        trust = sanitizeScalar(extras[SEMANTIC_EXTRA_KEYS.trust], HANDOFF_LIMITS.trust, issues, 'extras.trust')
+        if (trust === '') trust = undefined
+      } else {
+        add('字段 extras.trust 非字符串，已丢弃（未伪造闭集值）')
+      }
+    }
+    let validUntil: string | number | undefined
+    const rawUntil = extras[SEMANTIC_EXTRA_KEYS.validUntil]
+    if (rawUntil !== undefined && rawUntil !== null) {
+      if (typeof rawUntil === 'string') {
+        validUntil = sanitizeScalar(rawUntil, HANDOFF_LIMITS.validUntil, issues, 'extras.validUntil')
+        if (validUntil === '') validUntil = undefined
+      } else if (typeof rawUntil === 'number' && Number.isFinite(rawUntil)) {
+        validUntil = rawUntil
+      } else {
+        add('字段 extras.validUntil 非 ISO 串/有限数字，已丢弃（不瞎判时效）')
+      }
+    }
+    let evidence: string[] | undefined
+    if (extras[SEMANTIC_EXTRA_KEYS.evidence] !== undefined) {
+      evidence = sanitizeStringList(extras[SEMANTIC_EXTRA_KEYS.evidence], HANDOFF_LIMITS.evidenceItems, HANDOFF_LIMITS.evidenceItem, issues, 'extras.evidence')
+      if (evidence.length === 0) evidence = undefined
+    }
+    if (trust === undefined && validUntil === undefined && evidence === undefined) return { ok: true, meta: undefined, issues }
+    return { ok: true, meta: { trust: trust ?? '', ...(validUntil !== undefined ? { validUntil } : {}), ...(evidence !== undefined ? { evidence } : {}) }, issues }
+  } catch (e) {
+    return { ok: false, error: `信任与时效解析失败（fail-open）：${e instanceof Error ? e.message : String(e)}` }
+  }
+}
+
+/** P1b 跨 agent 通信元数据解析：五个标量字段逐个净化，类型不符丢弃并标注 */
+export function parseAgentCommMeta(extras: unknown): SemanticParseResult<AgentCommMetaV1> {
+  try {
+    if (!isRecord(extras)) return { ok: false, error: '通信元数据解析失败：输入不是对象' }
+    const issues: string[] = []
+    const scalar = (key: string, label: string, max: number): string | undefined => {
+      const raw = extras[key]
+      if (raw === undefined || raw === null) return undefined
+      if (typeof raw !== 'string') {
+        addNote(issues, `字段 extras.${key} 非字符串，已丢弃（未伪造）`)
+        return undefined
+      }
+      const clean = sanitizeScalar(raw, max, issues, `extras.${key}`)
+      return clean === '' ? undefined : clean
+    }
+    const returnTo = scalar(SEMANTIC_EXTRA_KEYS.returnTo, 'returnTo', HANDOFF_LIMITS.returnTo)
+    const accepts = scalar(SEMANTIC_EXTRA_KEYS.accepts, 'accepts', HANDOFF_LIMITS.schemaRef)
+    const returns = scalar(SEMANTIC_EXTRA_KEYS.returns, 'returns', HANDOFF_LIMITS.schemaRef)
+    const priority = scalar(SEMANTIC_EXTRA_KEYS.priority, 'priority', HANDOFF_LIMITS.priority)
+    let timeout: number | undefined
+    const rawTimeout = extras[SEMANTIC_EXTRA_KEYS.timeout]
+    if (rawTimeout !== undefined && rawTimeout !== null) {
+      if (typeof rawTimeout === 'number' && Number.isFinite(rawTimeout) && rawTimeout > 0) timeout = rawTimeout
+      else addNote(issues, '字段 extras.timeout 必须是正数（毫秒），已丢弃（未编造超时值）')
+    }
+    if (returnTo === undefined && accepts === undefined && returns === undefined && priority === undefined && timeout === undefined) {
+      return { ok: true, meta: undefined, issues }
+    }
+    return {
+      ok: true,
+      meta: {
+        ...(returnTo !== undefined ? { returnTo } : {}),
+        ...(accepts !== undefined ? { accepts } : {}),
+        ...(returns !== undefined ? { returns } : {}),
+        ...(priority !== undefined ? { priority } : {}),
+        ...(timeout !== undefined ? { timeout } : {}),
+      },
+      issues,
+    }
+  } catch (e) {
+    return { ok: false, error: `通信元数据解析失败（fail-open）：${e instanceof Error ? e.message : String(e)}` }
+  }
+}
+
+/**
+ * P1c 浏览器现场元数据解析：extras.browserScene → BrowserSceneV1。
+ * 红线（THREAT-MODEL 同级）：只认 site/confidence/handbackNote/note 白名单字段；
+ * cookie/凭据形态键一律剥离并标注红线拦截，键名可带出、值绝不回显（不传播凭据）；
+ * 不解析登录态、不驱动浏览器——本函数只做静态字段读取。
+ */
+export function parseBrowserScene(extras: unknown): SemanticParseResult<BrowserSceneV1> {
+  try {
+    if (!isRecord(extras)) return { ok: false, error: '浏览器现场元数据解析失败：输入不是对象' }
+    const issues: string[] = []
+    const raw = extras[SEMANTIC_EXTRA_KEYS.browserScene]
+    if (raw === undefined || raw === null) return { ok: true, meta: undefined, issues }
+    if (!isRecord(raw)) {
+      addNote(issues, '字段 extras.browserScene 非对象，已丢弃（未伪造）')
+      return { ok: true, meta: undefined, issues }
+    }
+    // 红线扫描：场景级未知键里的凭据形态键直接剥离
+    for (const key of Object.keys(raw)) {
+      if (key === 'sites' || key === 'note') continue
+      if (RED_LINE_KEY_TEST.test(key)) {
+        addNote(issues, `红线拦截：extras.browserScene.${key} 是 cookie/凭据形态字段，已剥离（不存 cookie——值未读取未回显）`)
+        continue
+      }
+      addNote(issues, `字段 extras.browserScene.${key} 不在白名单（sites/note），已丢弃（未伪造）`)
+    }
+    let note: string | undefined
+    if (raw['note'] !== undefined && raw['note'] !== null) {
+      if (typeof raw['note'] === 'string') {
+        note = sanitizeScalar(raw['note'], HANDOFF_LIMITS.handbackNote, issues, 'extras.browserScene.note')
+        if (note === '') note = undefined
+      } else {
+        addNote(issues, '字段 extras.browserScene.note 非字符串，已丢弃（未伪造）')
+      }
+    }
+    const sites: BrowserSceneSiteV1[] = []
+    const rawSites = raw['sites']
+    if (rawSites !== undefined && rawSites !== null) {
+      if (!Array.isArray(rawSites)) {
+        addNote(issues, '字段 extras.browserScene.sites 非数组，已丢弃（未伪造）')
+      } else {
+        const list = rawSites.slice(0, HANDOFF_LIMITS.browserSites)
+        if (rawSites.length > HANDOFF_LIMITS.browserSites) addNote(issues, `extras.browserScene.sites 超过 ${HANDOFF_LIMITS.browserSites} 条，已截断`)
+        for (let i = 0; i < list.length; i++) {
+          const item = list[i]
+          if (!isRecord(item)) {
+            addNote(issues, `extras.browserScene.sites[${i}] 非对象，已跳过（未伪造）`)
+            continue
+          }
+          let site = ''
+          if (typeof item['site'] === 'string') {
+            site = sanitizeScalar(item['site'], HANDOFF_LIMITS.site, issues, `extras.browserScene.sites[${i}].site`)
+          } else {
+            addNote(issues, `extras.browserScene.sites[${i}].site 非字符串，该条已跳过（未伪造）`)
+            continue
+          }
+          if (site === '') {
+            addNote(issues, `extras.browserScene.sites[${i}].site 消毒后为空，该条已跳过（未伪造）`)
+            continue
+          }
+          let confidence = ''
+          if (typeof item['confidence'] === 'string') {
+            confidence = sanitizeScalar(item['confidence'], HANDOFF_LIMITS.priority, issues, `extras.browserScene.sites[${i}].confidence`)
+          } else {
+            addNote(issues, `extras.browserScene.sites[${i}].confidence 非字符串，已按空串降级（未伪造闭集值）`)
+          }
+          let handbackNote: string | undefined
+          if (item['handbackNote'] !== undefined && item['handbackNote'] !== null) {
+            if (typeof item['handbackNote'] === 'string') {
+              handbackNote = sanitizeScalar(item['handbackNote'], HANDOFF_LIMITS.handbackNote, issues, `extras.browserScene.sites[${i}].handbackNote`)
+              if (handbackNote === '') handbackNote = undefined
+            } else {
+              addNote(issues, `extras.browserScene.sites[${i}].handbackNote 非字符串，已丢弃（未伪造）`)
+            }
+          }
+          // 条目级红线扫描：白名单外键一律剥离（含凭据形态键）
+          for (const key of Object.keys(item)) {
+            if (key === 'site' || key === 'confidence' || key === 'handbackNote') continue
+            if (RED_LINE_KEY_TEST.test(key)) {
+              addNote(issues, `红线拦截：extras.browserScene.sites[${i}].${key} 是 cookie/凭据形态字段，已剥离（不存 cookie——值未读取未回显）`)
+            } else {
+              addNote(issues, `字段 extras.browserScene.sites[${i}].${key} 不在白名单（site/confidence/handbackNote），已丢弃（未伪造）`)
+            }
+          }
+          sites.push({ site, confidence, ...(handbackNote !== undefined ? { handbackNote } : {}) })
+        }
+      }
+    }
+    if (sites.length === 0 && note === undefined) return { ok: true, meta: undefined, issues }
+    return { ok: true, meta: { sites, ...(note !== undefined ? { note } : {}) }, issues }
+  } catch (e) {
+    return { ok: false, error: `浏览器现场元数据解析失败（fail-open）：${e instanceof Error ? e.message : String(e)}` }
+  }
+}
+
+/** P1d 记忆治理签收策略解析：extras.governance → MemoryGovernanceV1（白名单字段；红线键剥离） */
+export function parseGovernanceMeta(extras: unknown): SemanticParseResult<MemoryGovernanceV1> {
+  try {
+    if (!isRecord(extras)) return { ok: false, error: '记忆治理解析失败：输入不是对象' }
+    const issues: string[] = []
+    const raw = extras[SEMANTIC_EXTRA_KEYS.governance]
+    if (raw === undefined || raw === null) return { ok: true, meta: undefined, issues }
+    if (!isRecord(raw)) {
+      addNote(issues, '字段 extras.governance 非对象，已丢弃（未伪造）')
+      return { ok: true, meta: undefined, issues }
+    }
+    const scalarField = (key: string): string | undefined => {
+      const v = raw[key]
+      if (v === undefined || v === null) return undefined
+      if (typeof v !== 'string') {
+        addNote(issues, `字段 extras.governance.${key} 非字符串，已丢弃（未伪造）`)
+        return undefined
+      }
+      const clean = sanitizeScalar(v, HANDOFF_LIMITS.governanceString, issues, `extras.governance.${key}`)
+      return clean === '' ? undefined : clean
+    }
+    const contributor = scalarField('contributor')
+    const consumer = scalarField('consumer')
+    const memoryVersion = scalarField('memoryVersion')
+    let reviewBeforeInject: boolean | undefined
+    const rawReview = raw['reviewBeforeInject']
+    if (rawReview !== undefined && rawReview !== null) {
+      if (typeof rawReview === 'boolean') reviewBeforeInject = rawReview
+      else addNote(issues, '字段 extras.governance.reviewBeforeInject 非布尔值，已丢弃（未伪造签收策略）')
+    }
+    let sources: string[] | undefined
+    if (raw['sources'] !== undefined) {
+      sources = sanitizeStringList(raw['sources'], HANDOFF_LIMITS.governanceSources, HANDOFF_LIMITS.returnTo, issues, 'extras.governance.sources')
+      if (sources.length === 0) sources = undefined
+    }
+    // 红线 + 白名单：治理块里不允许出现凭据形态键，白名单外键如实丢弃
+    for (const key of Object.keys(raw)) {
+      if (key === 'contributor' || key === 'consumer' || key === 'reviewBeforeInject' || key === 'memoryVersion' || key === 'sources') continue
+      if (RED_LINE_KEY_TEST.test(key)) {
+        addNote(issues, `红线拦截：extras.governance.${key} 是 cookie/凭据形态字段，已剥离（值未读取未回显）`)
+      } else {
+        addNote(issues, `字段 extras.governance.${key} 不在白名单（contributor/consumer/reviewBeforeInject/memoryVersion/sources），已丢弃（未伪造）`)
+      }
+    }
+    if (contributor === undefined && consumer === undefined && reviewBeforeInject === undefined && memoryVersion === undefined && sources === undefined) {
+      return { ok: true, meta: undefined, issues }
+    }
+    return {
+      ok: true,
+      meta: {
+        ...(contributor !== undefined ? { contributor } : {}),
+        ...(consumer !== undefined ? { consumer } : {}),
+        ...(reviewBeforeInject !== undefined ? { reviewBeforeInject } : {}),
+        ...(memoryVersion !== undefined ? { memoryVersion } : {}),
+        ...(sources !== undefined ? { sources } : {}),
+      },
+      issues,
+    }
+  } catch (e) {
+    return { ok: false, error: `记忆治理解析失败（fail-open）：${e instanceof Error ? e.message : String(e)}` }
+  }
+}
+
+/** validUntil 解析为 epoch 毫秒：ISO 串（Date.parse）或有限数字；解析不出回 null（不瞎判——与 reply.ts 同口径） */
+export function parseValidUntilMs(v: unknown): number | null {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null
+  if (typeof v === 'string' && v.trim() !== '') {
+    const n = Date.parse(v)
+    return Number.isFinite(n) ? n : null
+  }
+  return null
+}
+
 // --------------------------------------------------------------------------- conformance 校验
 
 const ISO8601 = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/
+
+/** conformance 回调形态（P1 语义字段检查与主体检查共用同一套闭包计数器） */
+type FlagFn = (path: string, rule: HandoffViolation['rule'], message: string) => void
+type CheckStringFn = (path: string, value: unknown, max: number, required: boolean, nonEmpty: boolean) => void
+type CheckClosedSetFn = (path: string, value: unknown, set: readonly string[]) => void
+type CheckTraversalFn = (path: string, value: unknown) => void
+
+/**
+ * P1 语义字段 conformance（extras 内，全部只在字段在场时检查——旧卡零新增违规）：
+ * - P1a：trust 闭集 / validUntil 格式（ISO 串或有限数字）/ evidence 字符串数组封顶；
+ * - P1b：returnTo/accepts/returns 字符串 / priority 闭集 / timeout 正数；
+ * - P1c：browserScene 结构（白名单键 + confidence 闭集；凭据形态键 = 红线违规）；
+ * - P1d：governance 结构（白名单键 + reviewBeforeInject 布尔 + sources 字符串数组）。
+ */
+function checkSemanticExtras(
+  extras: Record<string, unknown>,
+  flag: FlagFn,
+  checkString: CheckStringFn,
+  checkClosedSet: CheckClosedSetFn,
+  checkTraversal: CheckTraversalFn,
+  tick: () => void,
+): void {
+  // ── P1a ──
+  if (extras[SEMANTIC_EXTRA_KEYS.trust] !== undefined) {
+    checkString('extras.trust', extras[SEMANTIC_EXTRA_KEYS.trust], HANDOFF_LIMITS.trust, true, true)
+    checkClosedSet('extras.trust', extras[SEMANTIC_EXTRA_KEYS.trust], TRUST_LEVELS)
+  }
+  if (extras[SEMANTIC_EXTRA_KEYS.validUntil] !== undefined) {
+    tick()
+    const v = extras[SEMANTIC_EXTRA_KEYS.validUntil]
+    if (typeof v === 'string') {
+      checkString('extras.validUntil', v, HANDOFF_LIMITS.validUntil, true, true)
+      if (parseValidUntilMs(v) === null) flag('extras.validUntil', 'format', '必须是 ISO8601 时间戳（epoch 数字亦可）')
+    } else if (typeof v === 'number') {
+      if (!Number.isFinite(v)) flag('extras.validUntil', 'type', 'epoch 形态必须是有限数字')
+    } else {
+      flag('extras.validUntil', 'type', '必须是 ISO8601 串或 epoch 毫秒数')
+    }
+  }
+  if (extras[SEMANTIC_EXTRA_KEYS.evidence] !== undefined) {
+    tick()
+    const ev = extras[SEMANTIC_EXTRA_KEYS.evidence]
+    if (!Array.isArray(ev)) flag('extras.evidence', 'type', '必须是字符串数组')
+    else {
+      if (ev.length > HANDOFF_LIMITS.evidenceItems) flag('extras.evidence', 'limit', `超过 ${HANDOFF_LIMITS.evidenceItems} 条上限（当前 ${ev.length}）`)
+      ev.slice(0, HANDOFF_LIMITS.evidenceItems).forEach((item, i) => {
+        if (typeof item !== 'string') flag(`extras.evidence[${i}]`, 'type', '必须是字符串')
+        else if (item.length > HANDOFF_LIMITS.evidenceItem) flag(`extras.evidence[${i}]`, 'maxLength', `超过 ${HANDOFF_LIMITS.evidenceItem} 字符上限`)
+      })
+    }
+  }
+  // ── P1b ──
+  if (extras[SEMANTIC_EXTRA_KEYS.returnTo] !== undefined) {
+    checkString('extras.returnTo', extras[SEMANTIC_EXTRA_KEYS.returnTo], HANDOFF_LIMITS.returnTo, true, true)
+    checkTraversal('extras.returnTo', extras[SEMANTIC_EXTRA_KEYS.returnTo])
+  }
+  if (extras[SEMANTIC_EXTRA_KEYS.accepts] !== undefined) checkString('extras.accepts', extras[SEMANTIC_EXTRA_KEYS.accepts], HANDOFF_LIMITS.schemaRef, true, true)
+  if (extras[SEMANTIC_EXTRA_KEYS.returns] !== undefined) checkString('extras.returns', extras[SEMANTIC_EXTRA_KEYS.returns], HANDOFF_LIMITS.schemaRef, true, true)
+  if (extras[SEMANTIC_EXTRA_KEYS.priority] !== undefined) {
+    checkString('extras.priority', extras[SEMANTIC_EXTRA_KEYS.priority], HANDOFF_LIMITS.priority, true, true)
+    checkClosedSet('extras.priority', extras[SEMANTIC_EXTRA_KEYS.priority], AGENT_PRIORITIES)
+  }
+  if (extras[SEMANTIC_EXTRA_KEYS.timeout] !== undefined) {
+    tick()
+    const t = extras[SEMANTIC_EXTRA_KEYS.timeout]
+    if (typeof t !== 'number' || !Number.isFinite(t) || t <= 0) flag('extras.timeout', 'type', '必须是正数（毫秒）')
+  }
+  // ── P1c ──
+  if (extras[SEMANTIC_EXTRA_KEYS.browserScene] !== undefined) {
+    tick()
+    const scene = extras[SEMANTIC_EXTRA_KEYS.browserScene]
+    if (!isRecord(scene)) flag('extras.browserScene', 'type', '必须是对象')
+    else {
+      for (const key of Object.keys(scene)) {
+        if (key === 'sites' || key === 'note') continue
+        if (RED_LINE_KEY_TEST.test(key)) flag(`extras.browserScene.${key}`, 'closedSet', '红线：cookie/凭据形态字段禁止进 browserScene（不存 cookie）')
+        else flag(`extras.browserScene.${key}`, 'closedSet', 'browserScene 只允许 sites / note 键')
+      }
+      if (scene['note'] !== undefined) checkString('extras.browserScene.note', scene['note'], HANDOFF_LIMITS.handbackNote, true, false)
+      if (scene['sites'] !== undefined) {
+        tick()
+        const sites = scene['sites']
+        if (!Array.isArray(sites)) flag('extras.browserScene.sites', 'type', '必须是数组')
+        else {
+          if (sites.length > HANDOFF_LIMITS.browserSites) flag('extras.browserScene.sites', 'limit', `超过 ${HANDOFF_LIMITS.browserSites} 条上限`)
+          sites.slice(0, HANDOFF_LIMITS.browserSites).forEach((item, i) => {
+            tick()
+            if (!isRecord(item)) {
+              flag(`extras.browserScene.sites[${i}]`, 'type', '必须是对象')
+              return
+            }
+            checkString(`extras.browserScene.sites[${i}].site`, item['site'], HANDOFF_LIMITS.site, true, true)
+            checkString(`extras.browserScene.sites[${i}].confidence`, item['confidence'], HANDOFF_LIMITS.priority, true, true)
+            checkClosedSet(`extras.browserScene.sites[${i}].confidence`, item['confidence'], BROWSER_GATE_CONFIDENCES)
+            if (item['handbackNote'] !== undefined) checkString(`extras.browserScene.sites[${i}].handbackNote`, item['handbackNote'], HANDOFF_LIMITS.handbackNote, true, false)
+            for (const key of Object.keys(item)) {
+              if (key === 'site' || key === 'confidence' || key === 'handbackNote') continue
+              if (RED_LINE_KEY_TEST.test(key)) flag(`extras.browserScene.sites[${i}].${key}`, 'closedSet', '红线：cookie/凭据形态字段禁止进 browserScene（不存 cookie）')
+              else flag(`extras.browserScene.sites[${i}].${key}`, 'closedSet', '站点条目只允许 site / confidence / handbackNote 键')
+            }
+          })
+        }
+      }
+    }
+  }
+  // ── P1d ──
+  if (extras[SEMANTIC_EXTRA_KEYS.governance] !== undefined) {
+    tick()
+    const gov = extras[SEMANTIC_EXTRA_KEYS.governance]
+    if (!isRecord(gov)) flag('extras.governance', 'type', '必须是对象')
+    else {
+      for (const key of Object.keys(gov)) {
+        if (key === 'contributor' || key === 'consumer' || key === 'reviewBeforeInject' || key === 'memoryVersion' || key === 'sources') continue
+        if (RED_LINE_KEY_TEST.test(key)) flag(`extras.governance.${key}`, 'closedSet', '红线：cookie/凭据形态字段禁止进 governance')
+        else flag(`extras.governance.${key}`, 'closedSet', 'governance 只允许 contributor / consumer / reviewBeforeInject / memoryVersion / sources 键')
+      }
+      if (gov['contributor'] !== undefined) checkString('extras.governance.contributor', gov['contributor'], HANDOFF_LIMITS.governanceString, true, false)
+      if (gov['consumer'] !== undefined) checkString('extras.governance.consumer', gov['consumer'], HANDOFF_LIMITS.governanceString, true, false)
+      if (gov['memoryVersion'] !== undefined) checkString('extras.governance.memoryVersion', gov['memoryVersion'], HANDOFF_LIMITS.governanceString, true, false)
+      if (gov['reviewBeforeInject'] !== undefined) {
+        tick()
+        if (typeof gov['reviewBeforeInject'] !== 'boolean') flag('extras.governance.reviewBeforeInject', 'type', '必须是布尔值')
+      }
+      if (gov['sources'] !== undefined) {
+        tick()
+        const sources = gov['sources']
+        if (!Array.isArray(sources)) flag('extras.governance.sources', 'type', '必须是字符串数组')
+        else {
+          if (sources.length > HANDOFF_LIMITS.governanceSources) flag('extras.governance.sources', 'limit', `超过 ${HANDOFF_LIMITS.governanceSources} 条上限`)
+          sources.slice(0, HANDOFF_LIMITS.governanceSources).forEach((item, i) => {
+            if (typeof item !== 'string') flag(`extras.governance.sources[${i}]`, 'type', '必须是字符串')
+            else checkTraversal(`extras.governance.sources[${i}]`, item)
+          })
+        }
+      }
+    }
+  }
+}
 
 /** conformance 检查：必填 / 类型 / 长度上限 / 闭集 / 格式 / 路径穿越。不修改输入。 */
 export function validateHandoffCard(card: HandoffCardV1): HandoffValidationResult {
@@ -574,6 +1122,8 @@ export function validateHandoffCard(card: HandoffCardV1): HandoffValidationResul
       } catch (e) {
         flag('extras', 'type', `不可规范化：${e instanceof Error ? e.message : String(e)}`)
       }
+      // P1 语义字段 conformance（全部只在字段在场时检查——旧卡/无此字段的卡零新增违规）
+      checkSemanticExtras(card.extras, flag, checkString, checkClosedSet, checkTraversal, () => { checked += 1 })
     }
 
     if (card.anchors !== undefined) {

@@ -4,7 +4,10 @@
  *                                      附当前会话上下文预警 contextHealth——0.26 集成接线，
  *                                      无参/会话缺席时字段缺省，无参请求响应零变化；
  *                                      可选 ?ledger=1 附接力总账 state.ledger——0.26 第三波
- *                                      接线（aggregateLedger 三源翻账），无参请求响应零变化）
+ *                                      接线（aggregateLedger 三源翻账），无参请求响应零变化；
+ *                                      可选 ?recovery=1 预警态/取件异常时附可操作恢复卡
+ *                                      state.recoveryCard——0.3 旗舰3 救生艇2.0 接线，
+ *                                      未触发字段缺省）
  *   GET  /dsh-takeover/history         卡链历史 ?project=&cwd=（archived/ 已归档卡回查，
  *                                      与 handoff_inbox action=history 同一读取层）
  *   GET  /dsh-takeover/sessions        外部会话浏览列表 ?provider=&limit=（轻量发现层，不读内容；
@@ -16,6 +19,10 @@
  *                                      按钮的前置闸，0.26 第三波接线；预检绝不拦真实接管：
  *                                      端点异常由客户端 fail-open 放行）
  *   POST /dsh-takeover/takeover        一键接管/取件 {mode, provider?, reference?}——宿主会话控制器建新会话并投递指令
+ *   POST /dsh-takeover/reply           回灌 {id, text, confirm?, session?, lang?}——把人工回应经宿主
+ *                                      prompt RPC 投回卡源会话（0.3 旗舰2 F2a；幂等去重 +
+ *                                      fail-closed 投递闸：目标会话被用户手动停止/状态读不出
+ *                                      一律拒投；控制器不可达回 CONTROLLER_UNAVAILABLE）
  *   POST /dsh-takeover/provider        切 provider 开关 {provider, enabled}
  *   POST /dsh-takeover/clear-archived  清空 archived/
  *   POST /dsh-takeover/dismiss-pending 忽略一张待取件卡 {id}——原样移入 archived/（审计轨迹保留，不计消费）
@@ -35,9 +42,10 @@ import { defaultForeignReaders, foreignResolveOne, foreignSessionRead, foreignSe
 import { depositCommand, outboundCommand, OUTBOUND_LABELS, takeoverCommand, type Lang, type SessionRowLike } from './browser-view.ts'
 import { relayProvenancePath, writeRelayProvenance } from './relay-records.ts'
 import { pushMemoryCard, scanMemorySources } from './memory.ts'
-import { buildHandoffPreview, pushHandoff, inboxHistory, type HandoffPreview, type PushArgs } from './tools.ts'
-import { recordLifecycleEvent } from './lifecycle.ts'
-import { probeContexthealth, type ContexthealthReport } from './contexthealth.ts'
+import { buildHandoffPreview, classifyEnvFailure, classifyFailure, classifyGateFailure, classifyTriageFailure, failValue, pushHandoff, pushHandoffDry, inboxHistory, inboxReply, type FailCode, type HandoffPreview, type PushArgs } from './tools.ts'
+import { recordLifecycleEvent, readLifecycleEvents } from './lifecycle.ts'
+import { probeContexthealth, sessionEventsOf, type ContexthealthReport } from './contexthealth.ts'
+import { buildRecoveryCard, PICKUP_ANOMALY_REASONS, type RecoveryCardValue } from './recovery-card.ts'
 import { restoreFromArchived, searchInbox, setPin, unsetPin, type InboxSearchResult } from './inboxtriage.ts'
 import { anchorsOf, buildState, clearArchived, dismissPending, isProviderEnabled, setProviderEnabled } from './settings.ts'
 import { loadSyncConfig, syncNow, syncPull, syncPush, syncSetup, type SyncOutcome } from './sync.ts'
@@ -48,8 +56,9 @@ import { assessForeignTakeover, type PreflightCard } from './preflight.ts'
 import { buildDecisionBasis } from './timing-economics.ts'
 import { renderDeviceInbox, type CrossDeviceCard } from './cross-device.ts'
 import { detectStalls } from './receipt-bus.ts'
-import { mergeTeamStates, needsHumanAttention } from './team-bridge.ts'
-import { loadDeviceStates, loadReceipts, loadTeamStates } from './v3-store.ts'
+import { mergeTeamStates, needsHumanAttention, workerStateToCardDraft } from './team-bridge.ts'
+import { foldAckEvents } from './ackflow.ts'
+import { loadAckEvents, loadDeviceStates, loadReceipts, loadTeamStates } from './v3-store.ts'
 
 function sendJson(response: ServerResponse, code: number, body: unknown): void {
   response.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
@@ -262,6 +271,53 @@ function withContextHealth<T extends ReturnType<typeof buildState>>(state: T, se
 }
 
 /**
+ * 取件核验异常证据（0.3 旗舰3 救生艇 2.0 接线）：lifecycle 台账 stage=pickup 三闭集理由
+ * （drift_mismatch / git_unavailable / sig_tampered——「卡面与仓库现实脱节」的取侧落账）
+ * → 恢复卡触发证据清单（reason：target（detail）人读串，尾 20 条封顶防长尾放大）。
+ * 读盘失败 = 无证据（fail-open 空清单，不编造异常）。
+ */
+export function pickupAnomaliesOf(): string[] {
+  try {
+    return readLifecycleEvents()
+      .filter((e) => e.stage === 'pickup' && (PICKUP_ANOMALY_REASONS as readonly string[]).includes(e.reason))
+      .slice(-20)
+      .map((e) => `${e.reason}：${e.target}${e.detail !== '' ? `（${e.detail}）` : ''}`)
+  } catch {
+    return []
+  }
+}
+
+/**
+ * state + 可操作恢复卡展开（0.3 旗舰3 救生艇 2.0 接线，GET state?recovery=1）：预警态
+ * （contextHealth level ∈ warn/critical）或取件核验异常时，把 buildRecoveryCard 结果展开到
+ * state.recoveryCard——崩溃信号 / 规范快照（含确定性 checksum）/ 校验 / 四步恢复指引
+ * 全部来自 lifeboat2 数据面，本展开层不做恢复动作、不写盘。expectedChecksum 由调用方
+ * 经 ?expect= 提供时才做校验和比对。未触发 / 组装失败 → 字段缺省（无参请求响应零变化，
+ * recovery=1 且未触发的响应与同参不带本展开逐字段一致——卡缺席即字段缺席）。
+ */
+function withRecoveryCard<T extends ReturnType<typeof buildState>>(
+  state: T,
+  session: unknown,
+  sessionId: string,
+  expect: string,
+): T {
+  try {
+    const card = buildRecoveryCard({
+      health: (state as { contextHealth?: unknown }).contextHealth,
+      events: sessionEventsOf(session),
+      pickupAnomalies: pickupAnomaliesOf(),
+      expectedChecksum: expect !== '' ? expect : undefined,
+      sessionId,
+      machine: (state as { machineName?: unknown }).machineName,
+    })
+    if (card.ok && card.card !== null) {
+      ;(state as { recoveryCard?: RecoveryCardValue }).recoveryCard = card.card
+    }
+  } catch { /* 组装异常：字段缺省（fail-open，绝不拦 state） */ }
+  return state
+}
+
+/**
  * state + 收件箱检索展开（0.26 triage 接线）：GET state 带可选 q 参数时把
  * searchInbox 结果展开到 state.inboxQuery（includeBody=1 时逐卡读正文）。
  * 检索层承诺绝不抛出（枚举失败回规范 error 值），此处仍兜绝对意外——异常字段缺省。
@@ -292,20 +348,12 @@ function withLedger<T extends ReturnType<typeof buildState>>(state: T): T {
 // 一键接管：宿主会话控制器的最小面 + 投递核心。
 // 访问形态与官方包同款（dsh-schedule 直接 ctx.sessionController；cordis 对
 // 未挂载服务的属性访问会 throw——防御式取用，缺席即规范降级）。
+// 0.3 旗舰2 F2a：SessionControllerLike / sessionControllerOf 迁往 reply.ts
+// （回灌平面与接管共用同一控制器最小面），此处 re-export 兼容旧导入路径。
 // ---------------------------------------------------------------------------
 
-/** 会话控制器最小面（对齐 dsh-api-session-controller 0.2.0-rc.2 的 Remote 形状；多退少补） */
-export interface SessionControllerLike {
-  create(request?: { cwd?: string; workspaceId?: string }): Promise<{ sessionId: string }>
-  rename(request: { sessionId: string; title: string }): Promise<unknown>
-  prompt(request: {
-    requestId: string
-    sessionId: string
-    mode: 'queue' | 'steer'
-    content: Array<{ type: 'text'; text: string }>
-    clientTimeZone?: string
-  }, signal?: AbortSignal): Promise<{ accepted: true }>
-}
+export { sessionControllerOf, type SessionControllerLike } from './reply.ts'
+import { sessionControllerOf, type SessionControllerLike } from './reply.ts'
 
 /** 宿主存活会话服务最小面（SessionStore 结构子集，多退少补）：
  * get 按 id 查存活会话；list 枚举全部存活会话（0.26 第三波接线运行证据用——
@@ -315,33 +363,11 @@ export interface LiveSessionsLike {
   list?: () => unknown
 }
 
-/** 防御式取宿主会话控制器：服务挂在根 ctx（本插件 ctx 未 inject 该服务名，
- * 直接取会 throw「cannot get property without inject」——root 层即可达）。
- * 缺席/形态不符回 undefined（ 规范降级），绝不抛出。 */
-export function sessionControllerOf(ctx: unknown): SessionControllerLike | undefined {
-  const layers: unknown[] = []
-  try { layers.push((ctx as { root?: unknown }).root) } catch { /* root 不可达就试本层 */ }
-  layers.push(ctx)
-  for (const layer of layers) {
-    if (layer === null || typeof layer !== 'object') continue
-    try {
-      const sc: unknown = (layer as { sessionController?: unknown }).sessionController
-      if (sc === null || typeof sc !== 'object') continue
-      const o = sc as Record<string, unknown>
-      if (typeof o['create'] !== 'function' || typeof o['rename'] !== 'function' || typeof o['prompt'] !== 'function') {
-        continue
-      }
-      return sc as SessionControllerLike
-    } catch { /* 该层未注入（without inject），试下一层 */ }
-  }
-  return undefined
-}
-
 export type TakeoverMode = 'take' | 'take_deposit' | 'inbox'
 
 export type TakeoverOutcome =
   | { ok: true; sessionId: string; title: string }
-  | { ok: false; error: string; /** create 成功但后续失败的孤儿会话 id（不隐瞒，可循此清理） */ sessionId?: string }
+  | { ok: false; code: FailCode; error: string; /** create 成功但后续失败的孤儿会话 id（不隐瞒，可循此清理） */ sessionId?: string }
 
 const TAKEOVER_TITLE_MAX = 48
 const TAKEOVER_MODES: readonly TakeoverMode[] = ['take', 'take_deposit', 'inbox']
@@ -367,7 +393,7 @@ export async function admitTakeover(
   },
 ): Promise<TakeoverOutcome> {
   if (!TAKEOVER_MODES.includes(args.mode)) {
-    return { ok: false, error: `未知 mode：${String(args.mode)}（支持 ${TAKEOVER_MODES.join(' / ')}）` }
+    return failValue('ACTION_UNKNOWN', `未知 mode：${String(args.mode)}（支持 ${TAKEOVER_MODES.join(' / ')}）`)
   }
   const lang: 'zh' | 'en' = args.lang === 'en' ? 'en' : 'zh'
   let instruction: string
@@ -385,7 +411,8 @@ export async function admitTakeover(
     const provider = String(args.provider ?? '').trim().toLowerCase()
     const resolve = deps?.resolve ?? foreignResolveOne
     const resolved = await resolve({ provider, reference: args.reference }, undefined, deps?.env)
-    if (!resolved.ok) return resolved
+    // 失败原因码（0.27）：解析层失败值在本边界归类成稳定 code（停用/不可用/未知/找不到）
+    if (!resolved.ok) return { ...resolved, code: classifyGateFailure(resolved.error) }
     sourceAgent = provider
     sourceId = resolved.ref.id
     instruction = args.mode === 'take_deposit'
@@ -403,7 +430,7 @@ export async function admitTakeover(
     const created = await controller.create({})
     sessionId = (created as { sessionId?: unknown } | undefined)?.sessionId as string | undefined ?? ''
     if (sessionId === '') {
-      return { ok: false, error: '会话创建结果缺少 sessionId（宿主会话控制器形态变化）' }
+      return failValue('CONTROLLER_UNAVAILABLE', '会话创建结果缺少 sessionId（宿主会话控制器形态变化）')
     }
     const random = deps?.random ?? randomUUID
     await controller.rename({ sessionId, title })
@@ -445,8 +472,8 @@ export async function admitTakeover(
     const msg = e instanceof Error ? e.message : String(e)
     // create 已成功的失败（rename/prompt 阶段）：孤儿会话 id 随错误带出，不隐瞒
     return sessionId === ''
-      ? { ok: false, error: msg }
-      : { ok: false, error: `${msg}（已建会话 ${sessionId}「${title}」，可在会话树删除）`, sessionId }
+      ? failValue(classifyFailure(msg), msg)
+      : { ...failValue(classifyFailure(msg), `${msg}（已建会话 ${sessionId}「${title}」，可在会话树删除）`), sessionId }
   }
 }
 
@@ -554,16 +581,23 @@ export function registerTakeoverRoutes(
           // 0.26 triage 接线：可选 ?q=（&includeBody=1 读正文）——带检索词时附 inboxQuery。
           // 0.26 第三波接线：可选 ?ledger=1——带参时附接力总账 state.ledger（aggregateLedger
           // 三源翻账，面板「接力总账」懒加载块按需拉，30s 轮询主请求不背这笔账）。
+          // 0.3 旗舰3 救生艇2.0 接线：可选 ?recovery=1（&expect=<hex> 校验和期望值）——
+          // 预警态（contextHealth warn/critical）或取件核验异常时附可操作恢复卡
+          // state.recoveryCard（buildRecoveryCard：信号/快照/校验/四步指引），未触发字段缺省。
           const q = new URL(request.url ?? '/', 'http://localhost').searchParams
           const session = sessionById(q.get('sessionId') ?? '')
           const searchQ = q.get('q') ?? ''
           const includeBody = q.get('includeBody') === '1'
           const wantLedger = q.get('ledger') === '1'
+          const wantRecovery = q.get('recovery') === '1'
           void stateBody().then(
             (state) => {
               let out = session !== undefined && session !== null ? withContextHealth(state, session, tokenMeterOf()) : state
               if (searchQ.trim() !== '') out = withInboxQuery(out, searchQ, includeBody)
               if (wantLedger) out = withLedger(out)
+              // 0.3 旗舰3 救生艇 2.0 接线：?recovery=1 按需附可操作恢复卡（预警态或取件
+              // 异常才出卡，未触发字段缺省；同 inboxQuery「无参请求响应零变化」扩展）
+              if (wantRecovery) out = withRecoveryCard(out, session, (q.get('sessionId') ?? '').trim(), q.get('expect') ?? '')
               if (q.get('anchor') === '1') out = { ...out, anchors: anchorsOf() }
               sendJson(response, 200, out)
             },
@@ -690,12 +724,12 @@ export function registerTakeoverRoutes(
                 const controller = sessionControllerOf(ctx)
                 if (controller === undefined) {
                   // 规范降级：面板收到后自动退回复制指令路径
-                  sendJson(response, 200, { ok: false, error: '宿主缺会话控制器，一键接管不可用——请改用复制指令' })
+                  sendJson(response, 200, failValue('CONTROLLER_UNAVAILABLE', '宿主缺会话控制器，一键接管不可用——请改用复制指令'))
                   return
                 }
                 const mode = String(body['mode'] ?? '')
                 if (!(TAKEOVER_MODES as readonly string[]).includes(mode)) {
-                  sendJson(response, 200, { ok: false, error: `未知 mode：${mode}（支持 ${TAKEOVER_MODES.join(' / ')}）` })
+                  sendJson(response, 200, failValue('ACTION_UNKNOWN', `未知 mode：${mode}（支持 ${TAKEOVER_MODES.join(' / ')}）`))
                   return
                 }
                 const provider = String(body['provider'] ?? '')
@@ -787,13 +821,13 @@ export function registerTakeoverRoutes(
                   : outboundCommand(lang, targetLabel)
                 const sessionId = String(body['sessionId'] ?? '').trim()
                 if (sessionId === '') {
-                  sendJson(response, 200, { ok: false, error: '缺少当前会话 id（老宿主座位不带 sessionId 时走复制路径）', instruction })
+                  sendJson(response, 200, { ...failValue('ID_MISSING', '缺少当前会话 id（老宿主座位不带 sessionId 时走复制路径）'), instruction })
                   return
                 }
                 const controller = sessionControllerOf(ctx)
                 if (controller === undefined) {
                   // 规范降级：带指令回包，面板自动退回复制路径
-                  sendJson(response, 200, { ok: false, error: '宿主缺会话控制器，一键交接不可用——请复制指令粘进输入框', instruction })
+                  sendJson(response, 200, { ...failValue('CONTROLLER_UNAVAILABLE', '宿主缺会话控制器，一键交接不可用——请复制指令粘进输入框'), instruction })
                   return
                 }
                 void controller.prompt({
@@ -804,12 +838,49 @@ export function registerTakeoverRoutes(
                 }, new AbortController().signal).then(
                   () => { sendJson(response, 200, { ok: true }) },
                   (e: unknown) => {
-                    sendJson(response, 200, {
-                      ok: false,
-                      error: e instanceof Error ? e.message : String(e),
-                      instruction,
-                    })
+                    const msg = e instanceof Error ? e.message : String(e)
+                    sendJson(response, 200, { ...failValue(classifyFailure(msg), msg), instruction })
                   },
+                )
+              } catch (e) {
+                sendJson(response, 500, { ok: false, error: e instanceof Error ? e.message : String(e) })
+              }
+            },
+            (error: unknown) => { sendJson(response, 400, { ok: false, error: error instanceof Error ? error.message : String(error) }) },
+          )
+          return
+        }
+
+        if (sub === 'reply') {
+          // 回灌（0.3 旗舰2 F2a）：{ id, text, confirm?, session?, lang? }——把人工回应
+          // 经宿主 prompt RPC 投回卡源会话。幂等去重 / fail-closed 投递闸（用户 stop
+          // 优先、状态读不出不投）在 tools.inboxReply 编排里（纯函数面 reply.ts）；
+          // 控制器缺席回 channel 态 CONTROLLER_UNAVAILABLE，面板按 code 提示退回复制路径。
+          // 只经宿主 RPC，绝不直接写任何会话存储（T8 红线）。
+          if (request.method !== 'POST') {
+            response.writeHead(405, { allow: 'POST' })
+            response.end()
+            return
+          }
+          if (!sameOrigin(request)) {
+            sendJson(response, 403, { error: '仅接受同源请求' })
+            return
+          }
+          void readJsonBody(request).then(
+            (body) => {
+              try {
+                void inboxReply(
+                  {
+                    id: String(body['id'] ?? ''),
+                    text: String(body['text'] ?? ''),
+                    confirm: body['confirm'] === true,
+                    session: String(body['session'] ?? ''),
+                    lang: body['lang'] === 'en' ? 'en' : 'zh',
+                  },
+                  { sessions: rootSessionsOf(), controller: sessionControllerOf(ctx), reader: 'panel' },
+                ).then(
+                  (r) => sendJson(response, 200, r),
+                  (e: unknown) => { sendJson(response, 500, { ok: false, error: e instanceof Error ? e.message : String(e) }) },
                 )
               } catch (e) {
                 sendJson(response, 500, { ok: false, error: e instanceof Error ? e.message : String(e) })
@@ -850,7 +921,7 @@ export function registerTakeoverRoutes(
               try {
                 const keys = Array.isArray(body['keys']) ? body['keys'].map((x: unknown) => String(x)) : undefined
                 const result = pushMemoryCard({ keys, target: String(body['target'] ?? ''), title: String(body['title'] ?? '') })
-                sendJson(response, 200, result)
+                sendJson(response, 200, result.ok ? result : { ...result, code: classifyFailure(result.error) })
               } catch (e) {
                 sendJson(response, 500, { ok: false, error: e instanceof Error ? e.message : String(e) })
               }
@@ -928,7 +999,7 @@ export function registerTakeoverRoutes(
                   // abandoned（receipt.ts 模块头立约的落账形态；target 落卡 id，无正文）
                   recordLifecycleEvent({ stage: 'pickup', reason: 'abandoned', target: rawId.trim().replace(/[\\/]/g, ''), detail: 'dismiss 未取件' })
                 }
-                sendJson(response, r.ok ? 200 : 400, r)
+                sendJson(response, r.ok ? 200 : 400, r.ok ? r : { ...r, code: classifyTriageFailure(r.error) })
               } catch (e) {
                 sendJson(response, 500, { ok: false, error: e instanceof Error ? e.message : String(e) })
               }
@@ -956,7 +1027,7 @@ export function registerTakeoverRoutes(
               try {
                 const id = String(body['id'] ?? '')
                 const r = sub === 'pin' ? setPin(id) : unsetPin(id)
-                sendJson(response, r.ok ? 200 : 400, { ...r, action: sub })
+                sendJson(response, r.ok ? 200 : 400, { ...r, action: sub, ...(r.ok ? {} : { code: classifyTriageFailure(r.error) }) })
               } catch (e) {
                 sendJson(response, 500, { ok: false, error: e instanceof Error ? e.message : String(e) })
               }
@@ -983,7 +1054,7 @@ export function registerTakeoverRoutes(
             (body) => {
               try {
                 const r = restoreFromArchived(String(body['id'] ?? ''))
-                sendJson(response, r.ok ? 200 : 400, { ...r, action: 'restore-archived' })
+                sendJson(response, r.ok ? 200 : 400, { ...r, action: 'restore-archived', ...(r.ok ? {} : { code: classifyTriageFailure(r.error) }) })
               } catch (e) {
                 sendJson(response, 500, { ok: false, error: e instanceof Error ? e.message : String(e) })
               }
@@ -1016,8 +1087,15 @@ export function registerTakeoverRoutes(
                   else if (action === 'push') r = await syncPush()
                   else if (action === 'pull') r = await syncPull()
                   else r = { ok: false, action, error: `未知动作：${action}（支持 setup / now / push / pull）` }
+                  // 失败原因码（0.27）：sync 模块失败值在本边界归类成稳定 code；未知动作直接落 ACTION_UNKNOWN
+                  const coded: SyncOutcome & { code?: string } = r.ok
+                    ? r
+                    : { ...r, code: classifyFailure(r.error) }
+                  const finalBody = r.ok
+                    ? { ...r }
+                    : { ...coded, code: action === 'setup' || action === 'now' || action === 'push' || action === 'pull' ? coded.code : 'ACTION_UNKNOWN' }
                   // 带全量 state：同步状态就地刷新，免等 30s 轮询（provider 端点同款）
-                  sendJson(response, r.ok ? 200 : 400, { ...r, state: await stateBody() })
+                  sendJson(response, r.ok ? 200 : 400, { ...finalBody, state: await stateBody() })
                 } catch (e) {
                   sendJson(response, 500, { ok: false, error: e instanceof Error ? e.message : String(e) })
                 }
@@ -1053,7 +1131,7 @@ export function registerTakeoverRoutes(
                     sendJson(response, 200, dryRunRestore(file, passphrase))
                   } else if (action === 'apply') {
                     if (body['confirm'] !== true) {
-                      sendJson(response, 400, { ok: false, error: '还原是覆盖性动作：先 dry 预演，再带 confirm:true 落盘' })
+                      sendJson(response, 400, failValue('CONFIRM_REQUIRED', '还原是覆盖性动作：先 dry 预演，再带 confirm:true 落盘'))
                       return
                     }
                     const r = applyRestore(file, passphrase)
@@ -1063,10 +1141,12 @@ export function registerTakeoverRoutes(
                   } else if (action === 'list') {
                     sendJson(response, 200, { ok: true, backups: listBackups() })
                   } else {
-                    sendJson(response, 400, { ok: false, error: `未知动作：${action}（支持 create / dry / apply / rollback / list）` })
+                    sendJson(response, 400, failValue('ACTION_UNKNOWN', `未知动作：${action}（支持 create / dry / apply / rollback / list）`))
                   }
                 } catch (e) {
-                  sendJson(response, 400, { ok: false, error: e instanceof Error ? e.message : String(e) })
+                  // 失败原因码（0.27）：envbackup 模块抛错在本边界归类成稳定 code
+                  const msg = e instanceof Error ? e.message : String(e)
+                  sendJson(response, 400, failValue(classifyEnvFailure(msg), msg))
                 }
               })
             },
@@ -1095,7 +1175,7 @@ export function registerTakeoverRoutes(
                 try {
                   const sessionId = String(body['sessionId'] ?? '').trim()
                   if (sessionId === '') {
-                    sendJson(response, 200, { ok: false, error: '缺少 sessionId（老宿主座位不带当前会话 id，面板不出救生艇按钮）' })
+                    sendJson(response, 200, failValue('ID_MISSING', '缺少 sessionId（老宿主座位不带当前会话 id，面板不出救生艇按钮）'))
                     return
                   }
                   // 会话查找与 admitTakeover 同款（rootSessionsOf().get）；get 自身抛错也按缺席处理
@@ -1105,7 +1185,7 @@ export function registerTakeoverRoutes(
                     session = sessions?.get?.(sessionId)
                   } catch { /* 注入纪律代理可能抛：视作会话缺席 */ }
                   if (session === undefined || session === null) {
-                    sendJson(response, 200, { ok: false, error: `会话 ${sessionId} 不在场（宿主会话服务未挂载或会话已关闭）——救生艇需要活的会话事件流` })
+                    sendJson(response, 200, failValue('SESSION_NOT_FOUND', `会话 ${sessionId} 不在场（宿主会话服务未挂载或会话已关闭）——救生艇需要活的会话事件流`))
                     return
                   }
                   // 0.27 支柱①功能1——预览-确认（复用本端点，不新增端点名）：
@@ -1122,6 +1202,7 @@ export function registerTakeoverRoutes(
                   }
                   // 确认落盘：sections 是编辑后的六段（缺省 = 空对象 → 走事件流兜底，旧行为零变化）；
                   // pushHandoff 内部对段值做 ANSI/控制字符剥离 + 伪标题解除 + 128K 截断，外来输入不成注入面
+                  // （0.27 功能7：dry=true 同管线预演「本来会写什么」，零落盘——先解析 sections 供 preview/dry 共用）
                   const rawSections = body['sections']
                   const edited: PushArgs = {}
                   if (rawSections !== null && typeof rawSections === 'object') {
@@ -1129,6 +1210,13 @@ export function registerTakeoverRoutes(
                       const v = (rawSections as Record<string, unknown>)[k]
                       if (typeof v === 'string') (edited as Record<string, unknown>)[k] = v
                     }
+                  }
+                  // 0.27 功能7：dry 预演——与真实抢出同管线（confirmSkeleton 放行语义一致），
+                  // 零落盘返回「本来会写什么」逐文件三态；闸拒收以同一 code 如实报出
+                  if (body['dry'] === true) {
+                    const rehearsal = pushHandoffDry(session, { confirmSkeleton: true, ...edited }, { tokenMeter: tokenMeterOf() })
+                    sendJson(response, 200, rehearsal)
+                    return
                   }
                   // 0.26 probe 接线：写侧探测同享官方代价投影（tokenMeter 在手即传，缺席诚实降级）
                   const result = pushHandoff(session, { confirmSkeleton: true, ...edited }, { tokenMeter: tokenMeterOf() })
@@ -1208,7 +1296,21 @@ export function registerTakeoverRoutes(
                 compressionCount: q.has('compressionCount') ? Number(q.get('compressionCount')) : undefined,
                 cjkChars: q.has('cjkChars') ? Number(q.get('cjkChars')) : undefined,
               })
-              sendJson(response, 200, basis)
+              // 0.3 旗舰3 救生艇2.0 接线（decision 展开位）：预警态或取件核验异常时按需附
+              // 可操作恢复卡 .recovery（buildRecoveryCard 同 state 展开位口径：信号/快照/
+              // 校验/四步指引，缺口显式 unknowns；未触发字段缺省，决策响应其余零变化）
+              let recovery: RecoveryCardValue | undefined
+              try {
+                const card = buildRecoveryCard({
+                  health: report,
+                  events: sessionEventsOf(session),
+                  pickupAnomalies: pickupAnomaliesOf(),
+                  expectedChecksum: q.get('expect') ?? undefined,
+                  sessionId: q.get('sessionId') ?? '',
+                })
+                if (card.ok && card.card !== null) recovery = card.card
+              } catch { /* 恢复卡组装异常：字段缺省（fail-open，决策依据原样返回） */ }
+              sendJson(response, 200, { ...basis, ...(recovery !== undefined ? { recovery } : {}) })
             } catch (e) {
               sendJson(response, 200, { ok: false, error: e instanceof Error ? e.message : String(e) })
             }
@@ -1278,7 +1380,10 @@ export function registerTakeoverRoutes(
             return
           }
           // v3/team：团队接管状态——读 v3/team.jsonl 的 worker 快照，喂 needsHumanAttention +
-          // mergeTeamStates 出真实团队视图。无数据 = ok:true + 空列表（不是 error）。
+          // mergeTeamStates 出真实团队视图；0.3-S1 接线：每个需人 worker 逐条过
+          // workerStateToCardDraft 翻译成六段交接卡草稿随响应带出（drafts——纯翻译零写盘，
+          // 「团队状态 → 人接管卡」的产品面；非法状态如实计入 draftSkipped 不编草稿）。
+          // 无数据 = ok:true + 空列表（不是 error）。
           if (action === 'team') {
             const loaded = loadTeamStates()
             if (!loaded.ok) {
@@ -1287,20 +1392,69 @@ export function registerTakeoverRoutes(
             }
             const attention = needsHumanAttention(loaded.states)
             const merged = mergeTeamStates(loaded.states)
+            // 0.3-S1：需人 worker 逐条翻译成卡草稿（封顶 20；个别翻译失败如实计数不编草稿）
+            const actionable = merged.ok ? merged.actionable : []
+            const drafts = actionable.slice(0, 20).map((s) => workerStateToCardDraft(s))
+            const draftSkipped = drafts.filter((d) => !d.ok).length
             sendJson(response, 200, {
               ok: true,
               attention,
               merged,
+              ...(drafts.length > 0 ? { drafts, ...(draftSkipped > 0 ? { draftSkipped } : {}) } : {}),
               skipped: loaded.skipped,
               ...(loaded.states.length === 0 ? { note: '团队 worker 状态台账为空（如实空态，不编造告警）' } : {}),
             })
             return
           }
-          sendJson(response, 200, { ok: false, error: `未知 v3 端点：${action}（支持 decision / devices / stalls / team）` })
+          // v3/ack：签收生命周期只读视图（0.3 PLAN P1 第 3 条）——v3/ackflow.jsonl
+          // 事件流经 foldAckEvents 折叠成每卡四态（acked/submitted/reviewed/closed）；
+          // 同卡同人重复动作在回放侧折叠（duplicates 计数），非法转移/自验行进
+          // skipped 不遮蔽整面。可选 ?card= 过滤单卡；台账里在 pending/ 的卡附
+          // title/source（只读 join，卡已归档即缺省不编造）；台账空 = ok:true +
+          // 空清单 + 如实空态说明。纯展示，不做任务运行时，不提供任何写侧。
+          if (action === 'ack') {
+            void stateBody().then(
+              (state) => {
+                const loaded = loadAckEvents()
+                if (!loaded.ok) {
+                  sendJson(response, 200, { ok: false, error: loaded.error, capability: 'foldAckEvents' })
+                  return
+                }
+                const folded = foldAckEvents(loaded.events)
+                if (!folded.ok) {
+                  sendJson(response, 200, { ok: false, error: folded.error, capability: 'foldAckEvents' })
+                  return
+                }
+                const cardFilter = (q.get('card') ?? '').trim()
+                const pendingById = new Map<string, { title: string; source: string }>()
+                for (const p of state.pending ?? []) {
+                  pendingById.set(p.id, { title: p.title || p.preview || p.id, source: p.agent })
+                }
+                const all = folded.cards.map((c) => {
+                  const meta = pendingById.get(c.cardId)
+                  return meta !== undefined ? { ...c, title: meta.title, source: meta.source } : c
+                })
+                const cards = cardFilter === '' ? all : all.filter((c) => c.cardId === cardFilter)
+                sendJson(response, 200, {
+                  ok: true,
+                  cards,
+                  total: all.length,
+                  events: loaded.events.length,
+                  skipped: loaded.skipped + folded.skipped,
+                  duplicates: folded.duplicates,
+                  ...(cardFilter !== '' ? { card: cardFilter } : {}),
+                  ...(all.length === 0 ? { note: '签收台账为空（如实空态，不编造）——动作经 v3-store appendAckEvent 落账后在此呈现' } : {}),
+                })
+              },
+              (error: unknown) => { sendJson(response, 200, { ok: false, error: error instanceof Error ? error.message : String(error) }) },
+            )
+            return
+          }
+          sendJson(response, 200, { ok: false, error: `未知 v3 端点：${action}（支持 decision / devices / stalls / team / ack）` })
           return
         }
 
-        sendJson(response, 404, { error: `未知路由：/dsh-takeover/${sub}（支持 state / history / sessions / session-preview / preflight / takeover / send / memory-scan / memory-push / provider / clear-archived / dismiss-pending / pin / unpin / restore-archived / sync / env-backup / lifeboat / v3/*）` })
+        sendJson(response, 404, { error: `未知路由：/dsh-takeover/${sub}（支持 state / history / sessions / session-preview / preflight / takeover / send / reply / memory-scan / memory-push / provider / clear-archived / dismiss-pending / pin / unpin / restore-archived / sync / env-backup / lifeboat / v3/*）` })
       },
     }))
   })

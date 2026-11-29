@@ -241,7 +241,7 @@ describe('generateReceiptCard 端到端：extras round-trip + 挂链 + 账本', 
   test('fail-open：push 管线失败只回 ok:false，不抛、不拦调用方、账本不记 continued', () => {
     const home = tmpHome()
     try {
-      const boom = (): PushResult => ({ ok: false, error: '桩：出卡管线失败' })
+      const boom = (): PushResult => ({ ok: false, code: 'UNKNOWN', error: '桩：出卡管线失败' })
       const r = generateReceiptCard(
         { sourceId: 'ho-abc123-wxyz', verify: { branch: 'main', changedCount: 0 } },
         { push: boom, dir: home, now: NOW },

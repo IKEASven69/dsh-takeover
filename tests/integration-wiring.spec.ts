@@ -490,7 +490,7 @@ const browserWithRow = async (): Promise<void> => {
 let errs: string[] = []
 let notes: string[] = []
 
-test('预检闸 decline：拦截投递（不 POST takeover），basis 进错误横幅', async () => {
+test('预检闸 decline：拦截投递（不 POST takeover），basis 进回执横幅（失败红）', async () => {
   errs = []; notes = []
   stubPlan['/dsh-takeover/preflight'] = {
     body: { ok: true, card: { verdict: 'decline', wounds: [{ kind: 'integrity', item: '读取失败', detail: '读不出来' }], checks: [], basis: '会话日志读不出来，接管没有日志基础' } },
@@ -500,7 +500,9 @@ test('预检闸 decline：拦截投递（不 POST takeover），basis 进错误�
   await clickButton('接管')
   await flush()
   assert.equal(postedTakeover(), false, 'decline 必须拦停投递')
-  assert.ok(errs.some((m) => m.includes('建议放弃接管') && m.includes('日志读不出来')), 'basis 呈给用户不吞')
+  // 0.27 功能13 统一回执横幅：拦停是操作回执，走 onNotice 失败红通道（与 banner-receipt.spec.ts
+  // 的 [role=status] 回执锚点同一口径）——断言强度不变：basis 必须呈给用户、必须可读、绝不吞
+  assert.ok(notes.some((m) => m.includes('建议放弃接管') && m.includes('日志读不出来')), 'basis 呈给用户不吞')
 })
 
 test('预检闸 wounded：浮伤待确认（不直接投递），「仍要接管」确认后照常投递', async () => {

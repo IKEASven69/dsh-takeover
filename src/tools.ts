@@ -8,14 +8,15 @@
  */
 
 import { execFileSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
-import { existsSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { createHash, randomUUID } from 'node:crypto'
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { hostname } from 'node:os'
+import { gzipSync } from 'node:zlib'
 import { isLowInfoCardMarkdown } from './lowinfo.ts'
 import { scanSecrets } from './secretscan.ts'
-import { augmentPatchWithUntracked, resolvePatchText, restoreGzipPatch, writePatchSidecar, type RestoredPatch } from './patchpack.ts'
+import { augmentPatchWithUntracked, PATCH_CHUNK_BYTES, resolvePatchText, restoreGzipPatch, writePatchSidecar, type RestoredPatch } from './patchpack.ts'
 import { recordLifecycleEvent } from './lifecycle.ts'
-import { loadOrCreateSigningKey, signEnvelope, verifyEnvelopeSig, type SigVerdict } from './signing.ts'
+import { loadOrCreateSigningKey, signEnvelope, signingKeyPath, verifyEnvelopeSig, type SigVerdict } from './signing.ts'
 import { syncNow, syncPull, syncPush, syncSetup, syncStatusLine, syncStatusOf, type SyncOutcome, type SyncStatus } from './sync.ts'
 import { applyRestore, createBackup, dryRunRestore, listBackups, readBackupManifest, rollbackRestore, type BackupRow, type RestoreDiffRow } from './envbackup.ts'
 import { applyInject } from './configinject.ts'
@@ -37,6 +38,7 @@ import {
   listPendingReport,
   loadCard,
   parseCardLenient,
+  PATCH_MAX_BYTES,
   pendingDir,
   renderCard,
   archivedDir,
@@ -44,15 +46,17 @@ import {
   writeCard,
   type Card,
   type CardSections,
+  type PatchBundle,
   type TaskSnapshot,
 } from '@agent-handoff/core'
+import { DICTS, failCodeText, interpolate } from './locales.ts'
 import { collectFacts, probeSessionEvents, todoToTasks, type SessionFacts } from './collect.ts'
 // 0.26 集成接线（计划 §5.1）：接力体检 / 上下文预警 / 记忆蒸馏 / 延续回执。
 // receipt.ts 反向 import 本模块的 pushHandoff（ESM 晚绑定：其模块体不调用，取件热路径才用），
 // 本模块顶层 import receipt.ts 构成环——ESM 循环下函数级引用安全（tsdown 打包同先例 relay-records）。
 import { runFlightcheckSafe, type FlightcheckResult } from './flightcheck.ts'
 import { probeContexthealth, type ContexthealthReport } from './contexthealth.ts'
-import { consumeDistillSidecar, produceSnapshot } from './distill.ts'
+import { consumeDistillSidecar, produceSnapshot, HIPPO_SIDECAR_SUFFIX } from './distill.ts'
 import { generateReceiptCard } from './receipt.ts'
 // 0.26 扩展波接线（triage）：置顶 / 弃置恢复 / 正文过滤——handoff_inbox 的既有工具位扩展
 import { restoreFromArchived, searchInbox, setPin, unsetPin, type InboxSearchResult } from './inboxtriage.ts'
@@ -62,7 +66,29 @@ import { makeReceipt, detectStalls } from './receipt-bus.ts'
 import { HANDOFF_CARD_VERSION, parseHandoffCard, serializeHandoffCard } from './handoff-schema.ts'
 import { needsHumanAttention } from './team-bridge.ts'
 import { renderDeviceInbox } from './cross-device.ts'
-import { appendReceipt, loadReceipts, loadTeamStates, loadDeviceStates } from './v3-store.ts'
+import { appendReceipt, loadReceipts, loadTeamStates, loadDeviceStates, v3Dir, V3_FILE_MAX_BYTES } from './v3-store.ts'
+// 0.3 P0a 两条续接路径的保底溯源：continue-new 建新会话后落 relay/<sessionId>.json
+//（与面板 takeover 路由同一持久层；增益层 plugin record 是宿主面，工具路径不碰）
+import { writeRelayProvenance } from './relay-records.ts'
+// 0.3 旗舰2 F2a 接线：回灌平面（纯函数面在 reply.ts——载荷构造 / 幂等去重 /
+// 失败三态 / fail-closed 投递闸 / 控制器最小面）。投递只经宿主 prompt RPC（T8：
+// 绝不直接写任何会话存储）；本模块只做 IO 编排（读卡→去重→闸→RPC→落账）。
+import {
+  assessReplyGate,
+  buildReplyPayload,
+  buildReplyReceipt,
+  deriveCardStatus,
+  findDeliveredReply,
+  replyFingerprint,
+  sanitizeReplyLine,
+  sanitizeReplyText,
+  sessionControllerOf,
+  REPLY_TEXT_MAX,
+  type ReplyFailureKind,
+  type ReplyLedgerRow,
+  type SessionControllerLike,
+} from './reply.ts'
+import type { DeviceState } from './cross-device.ts'
 
 // ---------------------------------------------------------------------------
 // 共享收件箱的输入净化与上限：卡片正文/段落是外来输入，落盘后被 list/state
@@ -104,6 +130,133 @@ export function readableError(e: unknown): string {
     return e.message
   }
   return String(e)
+}
+
+// ---------------------------------------------------------------------------
+// C0. 失败原因码（0.27 支柱②功能5）：寄存/取件/同步每条失败路径给稳定 code。
+// 闭集注册表 + 规范失败值构造 + 跨模块边界归类；人话文案集中在 locales.ts
+//（键名带 failcode_ 前缀，zh/en 同加，经 failCodeText 取词）。本插件不新增工具名、
+// 不改 handoff: 1 卡面语义——code 只长在工具/端点的返回值上，纯增益字段。
+// ---------------------------------------------------------------------------
+
+/** 失败原因码闭集：新增失败路径必须落到既有码或在本表扩码，禁止裸字符串散落。
+ * 带注释的三档：失败码（ok:false 必带）/ 降级码（ok:true 但物质层/核验有实际损失，
+ * 随 results.warnings 带出）。 */
+export const FAIL_CODES = [
+  'UNKNOWN',                  // 未归类失败（error 原文随行=上下文，如实带出）
+  'SECRET_GATE',              // 密钥闸拒收（寄存/出卡/记忆卡）
+  'NO_COMPACTABLE_RANGE',     // 空壳卡守门：六段全兜底占位且未手写（无可压缩范围）
+  'PATCH_TOO_LARGE',          // 降级：未提交 diff 超限且自采失败，补丁未随卡
+  'SIGNATURE_MISMATCH',       // 降级：取件信封验签失败（tampered）
+  'GIT_DRIFT',                // 降级：取件 git 核验不符（MISMATCH）
+  'GIT_CONFLICT',             // 换机同步合并冲突（已中止，本地文件不动）
+  'GIT_TIMEOUT',              // git 命令超时
+  'GIT_ERROR',                // git 命令失败（其他）
+  'SYNC_NOT_CONFIGURED',      // 换机同步未启用
+  'REMOTE_URL_INVALID',       // 仓库地址不合法（空/协议不支持）
+  'REMOTE_CREDENTIALS_REJECTED', // 仓库地址内嵌凭据被拒
+  'PASSPHRASE_INVALID',       // 口令不合法或不对
+  'BACKUP_NOT_FOUND',         // 环境备份/检查点不存在或形态不符
+  'CONFIRM_REQUIRED',         // 覆盖性动作缺两步确认
+  'ID_MISSING',               // 缺少标识（卡 id / 会话引用 / 会话 id）
+  'ID_INVALID',               // 标识不合法（形态/超长/穿越/文件名形态）
+  'CARD_NOT_FOUND',           // 收件箱/archived 无此卡
+  'CARD_TOO_LARGE',           // 卡超尺寸上限拒载
+  'PICKUP_CONFLICT',          // 并发取件冲突
+  'CARD_UNREADABLE',          // 卡面无法渲染拒载
+  'NAME_CONFLICT',            // 恢复时 pending 已有同名文件
+  'ACTION_UNKNOWN',           // 未知 action/mode
+  'CONTEXT_RANGE_INVALID',    // 回读条数不合法（非正整数/超单次上限）
+  'CONTEXT_OUT_OF_RANGE',     // 回读越界（请求条数超过源会话现有事件数）
+  'CONTEXT_POINTER_STALE',    // 卡内指针与源会话失配（会话已压缩/截断）
+  'SESSION_UNAVAILABLE',      // 源会话事件流不可读
+  'SESSION_NOT_FOUND',        // 目标会话不在场
+  'REPLY_STOPPED',            // 回灌：目标会话已被停止（用户 stop 优先，缺显式 confirm 拒投）
+  'REPLY_STATUS_UNREADABLE',  // 回灌：目标会话状态/日志读不出（fail-closed 不投递）
+  'CONTROLLER_UNAVAILABLE',   // 宿主缺会话控制器（面板降级复制路径）
+  'PROVIDER_DISABLED',        // 目标家已在矩阵停用
+  'PROVIDER_UNSUPPORTED',     // 读取器本机不可用
+  'PROVIDER_UNKNOWN',         // 未知 provider 名
+  'TOKEN_METER_UNAVAILABLE',  // 降级：官方代价投影不可用（预警只按事件流口径出）
+] as const
+
+export type FailCode = (typeof FAIL_CODES)[number]
+
+const FAIL_CODE_SET: ReadonlySet<string> = new Set<string>(FAIL_CODES)
+
+/** 闭集闸：空/闭集外码一律归 UNKNOWN——「无 code 的失败归 UNKNOWN 且带上下文」的字面执行 */
+export function normalizeFailCode(code: unknown): FailCode {
+  return typeof code === 'string' && FAIL_CODE_SET.has(code) ? (code as FailCode) : 'UNKNOWN'
+}
+
+/** 规范失败值构造：code 必非空（闭集外归 UNKNOWN），error 原文随行=上下文 */
+export function failValue(code: FailCode | string | undefined | null, error: string): { ok: false; code: FailCode; error: string } {
+  return { ok: false, code: normalizeFailCode(code), error }
+}
+
+/** 归类表：各模块的确定性错误文案 → 闭集码。只认模块内常量文案，匹配不到绝不硬猜。 */
+const FAIL_CLASSIFIERS: ReadonlyArray<readonly [RegExp, FailCode]> = [
+  [/收件箱无此待取件|收件箱无此卡|archived 里没有这张卡|该卡未置顶/, 'CARD_NOT_FOUND'],
+  [/^非法卡片 id|路径穿越形态被拒|非法备份路径|备份文件名不合法|回滚目标必须是/, 'ID_INVALID'],
+  [/字节上限，拒载/, 'CARD_TOO_LARGE'],
+  [/正在被另一个进程取件/, 'PICKUP_CONFLICT'],
+  [/卡片无法渲染/, 'CARD_UNREADABLE'],
+  [/pending 已有同名文件，拒绝覆盖/, 'NAME_CONFLICT'],
+  [/^同步合并冲突/, 'GIT_CONFLICT'],
+  [/^git \S+ 超时/, 'GIT_TIMEOUT'],
+  [/^git \S+ 失败/, 'GIT_ERROR'],
+  [/^换机同步未启用/, 'SYNC_NOT_CONFIGURED'],
+  [/不得内嵌凭据/, 'REMOTE_CREDENTIALS_REJECTED'],
+  [/^仓库地址不能为空|^不支持的仓库协议/, 'REMOTE_URL_INVALID'],
+  [/口令至少 8 位|口令不对或包已损坏|解密失败：口令不对/, 'PASSPHRASE_INVALID'],
+  [/密钥闸/, 'SECRET_GATE'],
+  [/收件箱不可读|archived 目录枚举失败|pins\.json 写入失败/, 'UNKNOWN'],
+]
+
+/**
+ * 跨模块边界归类：按已知模块的确定性错误文案把失败映射到闭集码；认不出归 UNKNOWN。
+ * 用于「失败值产自本文件之外的模块（sync/envbackup/inboxtriage/v3-store/core）」的边界——
+ * 本文件直接构造的失败一律显式传码，不走猜测。
+ */
+export function classifyFailure(error: unknown): FailCode {
+  const msg = typeof error === 'string' ? error : error instanceof Error ? error.message : String(error ?? '')
+  for (const [re, code] of FAIL_CLASSIFIERS) {
+    if (re.test(msg)) return code
+  }
+  return 'UNKNOWN'
+}
+
+/**
+ * env-backup 边界归类：handoff_env 的失败值产自 envbackup/configinject 模块，
+ * 文案类目与本文件不同——先按 env 专属短语归类，再落通用表；认不出归 UNKNOWN。
+ */
+export function classifyEnvFailure(error: unknown): FailCode {
+  const msg = typeof error === 'string' ? error : error instanceof Error ? error.message : String(error ?? '')
+  if (/魔数不符|备份范围内没有找到任何文件|checkpoint 目录不完整|ENOENT|no such file/i.test(msg)) return 'BACKUP_NOT_FOUND'
+  return classifyFailure(msg)
+}
+
+/** 收件箱 triage 边界归类（pin/unpin/restore 的错误值产自 inboxtriage 模块） */
+export function classifyTriageFailure(error: unknown): FailCode {
+  const msg = typeof error === 'string' ? error : error instanceof Error ? error.message : String(error ?? '')
+  if (/id 不能为空/.test(msg)) return 'ID_MISSING'
+  return classifyFailure(msg)
+}
+
+/** 接管门归类（foreign.ts 门失败的确定性文案） */
+export function classifyGateFailure(error: unknown): FailCode {
+  const msg = typeof error === 'string' ? error : error instanceof Error ? error.message : String(error ?? '')
+  if (/已在设置中停用/.test(msg)) return 'PROVIDER_DISABLED'
+  if (/读取器不可用/.test(msg)) return 'PROVIDER_UNSUPPORTED'
+  if (/^未知 provider/.test(msg)) return 'PROVIDER_UNKNOWN'
+  if (/找不到会话|没有发现任何会话/.test(msg)) return 'SESSION_NOT_FOUND'
+  if (/缺少会话引用/.test(msg)) return 'ID_MISSING'
+  return classifyFailure(msg)
+}
+
+/** 给既有模块的规范失败值补 code（不改其模块，只在边界补码；error 原文原样保留=上下文） */
+export function withFailCode<T extends { ok: false; error: string }>(r: T): T & { code: FailCode } {
+  return { ...r, code: classifyFailure(r.error) }
 }
 
 // ---------------------------------------------------------------------------
@@ -598,9 +751,68 @@ function consumePatch(id: string, dir?: string): RestoredPatch | undefined {
   return undefined
 }
 
+/** 工具侧词典取词（zh 直出，文案单源在 locales.ts——zh/en 同键，面板可用 en） */
+function zt(key: string, params?: Record<string, unknown>): string {
+  return interpolate(DICTS.zh[key] ?? key, params)
+}
+
+/** 失败回执统一行（0.27 功能5）：code + 人话文案（failCodeText 按 code 取词典）+ 原始错误上下文 */
+function failLine(label: string, value: { code?: unknown; error?: unknown }): string {
+  const code = normalizeFailCode(value?.code)
+  const raw = typeof value?.error === 'string' ? value.error : JSON.stringify(value?.error)
+  return `❌ ${label}（${code}）：${failCodeText(code, 'zh')}\n原始错误：${raw}`
+}
+
 /** 渲染：execute 返回规范值对象，render 包成中文 text block（导出仅为单测） */
 export function renderPush(_args: unknown, value: unknown): Array<{ type: 'text'; text: string }> {
-  const v = value as { ok?: boolean; id?: string; path?: string; skipped?: boolean; note?: string; coverage?: unknown; contextHealth?: ContexthealthReport; error?: unknown }
+  const v = value as {
+    ok?: boolean; dry?: boolean; id?: string; path?: string; skipped?: boolean; note?: string
+    coverage?: unknown; contextHealth?: ContexthealthReport; warnings?: string[]
+    wouldWrite?: DryWriteRow[]; conditional?: string[]; guide?: string; error?: unknown
+    action?: string; removed?: string[]; ledger?: string; deduped?: boolean
+    wouldRemove?: string[]; undoId?: string; code?: unknown
+  }
+  // push 撤销（0.3-P0b）：成功回执 / 幂等命中 / 两步确认预告三种形态
+  if (v?.action === 'undo') {
+    if (v.ok === true) {
+      if (v.deduped === true) {
+        const lines = [`🔁 撤销幂等命中：卡 ${v.id ?? ''} 此前已回滚——本次未重复删除`]
+        if (typeof v.note === 'string' && v.note !== '') lines.push(`⚠️ ${v.note}`)
+        return [{ type: 'text', text: lines.join('\n') }]
+      }
+      const lines = [`↩️ 已撤销寄存：卡 ${v.id ?? ''} 的随卡文件已从 pending/ 删除（${(v.removed ?? []).length} 份：${(v.removed ?? []).join('、')}）`, `台账留痕：${v.ledger ?? ''}`]
+      if (typeof v.note === 'string' && v.note !== '') lines.push(`⚠️ ${v.note}`)
+      return [{ type: 'text', text: lines.join('\n') }]
+    }
+    if (v.code === 'CONFIRM_REQUIRED' && Array.isArray(v.wouldRemove)) {
+      return [{ type: 'text', text: [
+        `🛑 撤销待确认（两步确认）：卡 ${v.undoId ?? v.id ?? ''} 将删除 pending/ 随卡文件 ${(v.wouldRemove).length} 份`,
+        ...(v.wouldRemove as string[]).map((f) => `- ${f}`),
+        typeof v.error === 'string' ? v.error : '',
+      ].filter(Boolean).join('\n') }]
+    }
+    return [{ type: 'text', text: failLine('撤销失败', v ?? {}) }]
+  }
+  // dry 预演（0.27 功能7）：明示「本来会写什么」，零落盘回执
+  if (v?.ok === true && v.dry === true) {
+    const lines = [`🔍 ${zt('dryLead')}`, zt('dryIdNote'), '', zt('dryWouldWrite')]
+    for (const row of v.wouldWrite ?? []) {
+      const state = row.state === 'create' ? zt('dryStateCreate') : row.state === 'overwrite' ? zt('dryStateOverwrite') : zt('dryStateSame')
+      const kb = row.bytes >= 1024 ? `${Math.max(1, Math.round(row.bytes / 1024))} KB` : `${row.bytes} B`
+      let line = interpolate(zt('dryStateDetail'), { file: row.file, state, bytes: kb })
+      if (row.state === 'overwrite') {
+        line += interpolate(zt('dryOverwriteDetail'), { bytes: row.existingBytes ?? 0, sha: (row.existingSha256 ?? '').slice(0, 12) })
+      }
+      lines.push(`- ${line}`)
+    }
+    for (const c of v.conditional ?? []) lines.push(`· ${c}`)
+    if (Array.isArray(v.warnings)) {
+      for (const w of v.warnings) lines.push(`⚠️ 降级（${w}）：${failCodeText(w, 'zh')}`)
+    }
+    if (typeof v.note === 'string' && v.note !== '') lines.push(`⚠️ ${v.note}`)
+    lines.push('', v.guide ?? '')
+    return [{ type: 'text', text: lines.join('\n') }]
+  }
   if (v?.ok === true) {
     const lines = [`✅ 交接卡片已寄存：${v.id ?? ''}`, `路径：${v.path ?? ''}`]
     const coverageLine = renderCoverageLine(v.coverage)
@@ -611,11 +823,16 @@ export function renderPush(_args: unknown, value: unknown): Array<{ type: 'text'
       if (ch.level === 'critical') lines.push(`🚨 上下文预警（critical）：${ch.basis}`)
       else if (ch.level === 'warn') lines.push(`⚠️ 上下文预警（warn）：${ch.basis}`)
     }
+    // 降级原因码（0.27 功能5）：物质层/核验有实际损失时按 code 出人话文案
+    if (Array.isArray(v.warnings)) {
+      for (const w of v.warnings) lines.push(`⚠️ 降级（${w}）：${failCodeText(w, 'zh')}`)
+    }
+    if (typeof v.guide === 'string' && v.guide !== '') lines.push('', v.guide)
     if (typeof v.note === 'string' && v.note !== '') lines.push(`⚠️ ${v.note}`)
     lines.push('任何 agent 可用 handoff_inbox（或 /inbox）取件。')
     return [{ type: 'text', text: lines.join('\n') }]
   }
-  return [{ type: 'text', text: `❌ 寄存失败：${typeof v?.error === 'string' ? v.error : JSON.stringify(v?.error)}` }]
+  return [{ type: 'text', text: failLine('寄存失败', v ?? {}) }]
 }
 
 export function renderInbox(_args: unknown, value: unknown): Array<{ type: 'text'; text: string }> {
@@ -658,10 +875,38 @@ export function renderInbox(_args: unknown, value: unknown): Array<{ type: 'text
     view?: { groups?: { needsMe?: unknown[]; mine?: unknown[]; archived?: unknown[]; stale?: unknown[] }; otherDevices?: number }
     claims?: number
     cardCount?: number
+    replyId?: string
+    targetSession?: string
+    deduped?: boolean
+    status?: string
+    extras?: { status?: string; replyId?: string; replyAt?: string }
+    gate?: { kind?: string; note?: string; override?: boolean }
+    payloadChars?: number
+    requestId?: string
+    note?: string
+    kind?: string
     error?: unknown
+    code?: unknown
+    safetyCard?: { id?: string; path?: string }
+    payload?: string
+    title?: string
+    sessionId?: string
+    confirmText?: string
+    undoId?: string
+  }
+  // 原地清空续接（0.3-P0a 路径①）：CONFIRM_REQUIRED 是 ok:false，分支须先于通用失败回执——
+  // 两步确认文案（明示不可逆风险）单独呈现；成功形态（载荷全文注入本轮）在下方 ok 段
+  if (v?.action === 'clear-continue' && v.ok !== true) {
+    if (v.code === 'CONFIRM_REQUIRED') {
+      return [{ type: 'text', text: typeof v.error === 'string' ? v.error : failLine('原地清空续接待确认', v ?? {}) }]
+    }
+    return [{ type: 'text', text: failLine('原地清空续接失败', v ?? {}) }]
+  }
+  if (v?.action === 'continue-new' && v.ok !== true) {
+    return [{ type: 'text', text: failLine('新会话续接失败', v ?? {}) }]
   }
   if (v?.ok !== true) {
-    return [{ type: 'text', text: `❌ 收件箱操作失败：${typeof v?.error === 'string' ? v.error : JSON.stringify(v?.error)}` }]
+    return [{ type: 'text', text: failLine('收件箱操作失败', v ?? {}) }]
   }
   // 0.3 只读三动作渲染面：只报事实计数与告警摘要，坏行跳过如实附注
   if (v.action === 'v3-receipts') {
@@ -705,6 +950,55 @@ export function renderInbox(_args: unknown, value: unknown): Array<{ type: 'text
     const notes: string[] = []
     if ((v.skippedOversize?.length ?? 0) > 0) notes.push(`⚠️ 超尺寸卡未进正文扫描面：${v.skippedOversize?.join('、')}（元字段照扫）`)
     return [{ type: 'text', text: [head, ...lines, ...notes].join('\n') }]
+  }
+  // 回灌（0.3 旗舰2 F2a）：投递成功 / 幂等命中两种形态的渲染面（失败走通用 failLine，
+  // code → failCodeText 人话文案；kind 三态随 code 一起进规范值）
+  if (v.action === 'reply') {
+    const gate = v.gate
+    if (v.deduped === true) {
+      const lines = [`🔁 回灌幂等命中：卡 ${v.id ?? ''} 的同文回复已投递过（replyId ${v.replyId ?? ''}，投递于 ${(v.extras?.replyAt ?? '') || '未知时刻'}）——本次未重复投递、未重复落账`]
+      if (typeof v.note === 'string' && v.note !== '') lines.push(`⚠️ ${v.note}`)
+      return [{ type: 'text', text: lines.join('\n') }]
+    }
+    const statusLabels: Record<string, string> = { delivered: '已投递', acknowledged: '已读', taken: '已接管', replied: '已回复', archived: '已归档', stale: '已失效' }
+    const statusText = typeof v.status === 'string' ? (statusLabels[v.status] ?? v.status) : '未知'
+    const lines = [`↩️ 已回灌：卡 ${v.id ?? ''} → 会话 ${v.targetSession ?? ''}（queue 投递 ${typeof v.payloadChars === 'number' ? v.payloadChars : '?'} chars）｜卡状态：${statusText}`]
+    if (gate?.kind === 'stopped' && gate.override === true) {
+      lines.push(`⚠️ 本条投递经显式 confirm 覆盖「目标会话已停止」闸（${gate.note ?? ''}）——用户 stop 优先，请确认这正是你要的打断`)
+    }
+    if (typeof v.note === 'string' && v.note !== '') lines.push(`⚠️ ${v.note}`)
+    return [{ type: 'text', text: lines.join('\n') }]
+  }
+  // 原地清空续接（0.3-P0a 路径①）：成功 = 载荷全文注入本轮（模型据此续接）；
+  // CONFIRM_REQUIRED = 两步确认文案（明示不可逆风险，零副作用）；其余失败走通用 failLine
+  if (v.action === 'clear-continue') {
+    if (v.ok === true) {
+      const gate = v.gate
+      const lines = [
+        `🧹 原地清空续接已确认：本会话按卡 ${v.id ?? ''} 重置工作集继续`,
+        `↩️ 回退锚点：续接前快照卡 ${(v.safetyCard as { id?: string } | undefined)?.id ?? ''}（${(v.safetyCard as { path?: string } | undefined)?.path ?? ''}）——要找回清空前的上下文，取件这张快照卡即可`,
+        ...(gate?.kind === 'stopped' && gate.override === true
+          ? [`⚠️ 本条续接经显式 confirm 覆盖「当前会话已停止」闸（${gate.note ?? ''}）——用户 stop 优先，请确认这正是你要的继续`]
+          : []),
+        ...(typeof v.note === 'string' && v.note !== '' ? [`⚠️ ${v.note}`] : []),
+        '',
+        v.payload ?? '',
+      ]
+      return [{ type: 'text', text: lines.join('\n') }]
+    }
+    if (v.code === 'CONFIRM_REQUIRED') {
+      return [{ type: 'text', text: typeof v.error === 'string' ? v.error : failLine('原地清空续接待确认', v ?? {}) }]
+    }
+    return [{ type: 'text', text: failLine('原地清空续接失败', v ?? {}) }]
+  }
+  // 新会话注入续接（0.3-P0a 路径②）：一句话回执 + 新会话 id（自动打开口径如实说明）
+  if (v.action === 'continue-new') {
+    if (v.ok === true) {
+      const lines = [`🆕 新会话续接已投递：卡 ${v.id ?? ''} → 新会话「${v.title ?? ''}」（sessionId ${v.sessionId ?? ''}）`]
+      if (typeof v.note === 'string' && v.note !== '') lines.push(`ℹ️ ${v.note}`)
+      return [{ type: 'text', text: lines.join('\n') }]
+    }
+    return [{ type: 'text', text: failLine('新会话续接失败', v ?? {}) }]
   }
   if (v.action === 'list') {
     const cards = v.cards ?? []
@@ -822,7 +1116,19 @@ export interface PushArgs {
   allowSecrets?: boolean
   /** 交接预览-确认（0.27 功能1）：true 只返回六段草稿不落盘；用户编辑后去掉此标志重传即寄存 */
   preview?: boolean
+  /** dry 预演（0.27 功能7）：与真实寄存同管线同闸，但零落盘——返回「本来会写什么」
+   * 逐文件三态预告 + 首次使用引导。真实寄存去掉此标志即可 */
+  dry?: boolean
+  /** 撤销（0.3-P0b）：传要回滚的卡 id——回滚该次寄存写入 pending/ 的全部随卡文件
+   * （<id>.md / .patch* / .envelope.json / .hippo.jsonl）并落 undo 台账行。
+   * 两步强制：不带 undoConfirm 先回「将删清单 + 确认文案」（零删除）；已取件归档的卡拒绝回滚 */
+  undo?: string
+  /** undo 必须显式 true：确认删除该卡在 pending/ 的全部随卡文件（删除性动作两步确认） */
+  undoConfirm?: boolean
 }
+
+/** 失败原因码（0.27 功能5）：失败值必带 code，闭集见 FAIL_CODES */
+export type FailCodeOn = { code: FailCode }
 
 export type PushResult =
   | {
@@ -840,12 +1146,473 @@ export type PushResult =
       skeleton?: boolean
       /** 密钥闸旁路留痕：命中规则名列表 */
       secretsBypass?: string[]
+      /** 降级原因码（0.27 功能5）：物质层/核验有实际损失但不拦寄存时如实带出
+       *（PATCH_TOO_LARGE / TOKEN_METER_UNAVAILABLE）；顺利缺省 */
+      warnings?: FailCode[]
+      /** 首次使用引导（0.27 功能7）：本机收件箱（pending+archived）为空时随结果返回 */
+      guide?: string
       /** 上下文预警旁证（0.26 集成接线）：pushHandoff 内跟 probeSessionEvents 后的
        * 一次探测，仅在探出 warn/critical 时随结果带出（写侧旁证与缓存，不承担轮询
        * 呈现——面板真相在 GET state 的 state.contextHealth）。ok/unknown 不占字段。 */
       contextHealth?: ContexthealthReport
     }
+  | { ok: false; code: FailCode; error: string }
+
+/** dry 预演「将写文件」三态行（将新建/将覆盖/将相同；覆盖时明示覆盖掉什么） */
+export type DryWriteRow = {
+  /** pending/ 内文件名（<id>.md / <id>.envelope.json / 补丁边车） */
+  file: string
+  state: 'create' | 'overwrite' | 'same'
+  /** 将写内容字节数 */
+  bytes: number
+  /** 将写内容 sha256（hex） */
+  sha256: string
+  /** 覆盖/相同时：盘上现有字节数 */
+  existingBytes?: number
+  /** 覆盖时：将被覆盖掉的内容指纹（「明示会覆盖掉什么」） */
+  existingSha256?: string
+}
+
+/** dry 预演返回面（0.27 功能7）：与真实寄存同管线同闸，零落盘 */
+export type PushDryResult =
+  | {
+      ok: true
+      dry: true
+      /** 本次预演临时生成的卡 id（真实寄存会重新生成，不固定沿用） */
+      id: string
+      /** 六段最终草稿（含兜底/接力拼接/警告段合并，与真实寄存逐字一致） */
+      sections: HandoffPreviewSections
+      /** 机器锚点（与真实寄存同源同次采集） */
+      anchor: HandoffAnchor
+      coverage: CoverageStats
+      /** 本来会写什么：逐文件三态预告（全部零写入） */
+      wouldWrite: DryWriteRow[]
+      /** 条件性写入说明（dry 不预演、真实寄存可能发生的额外写入） */
+      conditional: string[]
+      /** 首次使用引导（dry 预演恒带） */
+      guide: string
+      /** 降级原因码（同 PushResult.warnings 口径） */
+      warnings?: FailCode[]
+      skipped: boolean
+      note: string
+    }
+  | { ok: false; code: FailCode; error: string }
+
+/** 补丁边车落盘计划（writePatchSidecar 的零写镜像）：等价 dry 形态的关键——
+ * 决策口径与 patchpack.writePatchSidecar 逐行同源（≤512KB 纯文本 / gzip 单块 / 480KB 分块），
+ * 等价性由 tests/failcode-dry.spec.ts 以真实 writePatchSidecar 对照验证。 */
+export type PatchSidecarPlan = {
+  format: 'plain' | 'gzip' | 'gzip-chunked'
+  chunks: number
+  /** 逐文件计划（文件名 + 将写内容本体——三态比对与字节数都用它） */
+  items: Array<{ file: string; data: Buffer }>
+  /** 未压缩补丁全文字节数（与 PatchInfo.bytes 同口径） */
+  plainBytes: number
+}
+
+/** 补丁边车计划（纯函数零写盘）：输入补丁全文，输出「真实寄存会写哪些文件、各带什么字节」 */
+export function planPatchSidecar(id: string, patch: string): PatchSidecarPlan {
+  const plainBytes = Buffer.byteLength(patch, 'utf-8')
+  if (plainBytes <= PATCH_MAX_BYTES) {
+    return { format: 'plain', chunks: 0, items: [{ file: `${id}.patch`, data: Buffer.from(patch, 'utf-8') }], plainBytes }
+  }
+  const gz = gzipSync(Buffer.from(patch, 'utf-8'))
+  if (gz.byteLength <= PATCH_MAX_BYTES) {
+    return { format: 'gzip', chunks: 1, items: [{ file: `${id}.patch.gz`, data: gz }], plainBytes }
+  }
+  const total = Math.ceil(gz.byteLength / PATCH_CHUNK_BYTES)
+  const items: Array<{ file: string; data: Buffer }> = []
+  for (let i = 0; i < total; i++) {
+    items.push({
+      file: `${id}.patch.${String(i + 1).padStart(3, '0')}.gz`,
+      data: gz.subarray(i * PATCH_CHUNK_BYTES, Math.min((i + 1) * PATCH_CHUNK_BYTES, gz.byteLength)),
+    })
+  }
+  return { format: 'gzip-chunked', chunks: total, items, plainBytes }
+}
+
+/** 三态判定（纯函数，IO 注入可单测）：盘上无文件=create；有且字节不同=overwrite
+ *（带 existingSha256=明示覆盖掉什么）；字节全同=same。缺省探真实 pending/。 */
+export function dryWriteState(
+  file: string,
+  data: Buffer,
+  probe?: { exists: (path: string) => boolean; read: (path: string) => Buffer },
+  dir?: string,
+): DryWriteRow {
+  const sha = createHash('sha256').update(data).digest('hex')
+  const path = join(pendingDir(dir), file)
+  let exists = false
+  try {
+    exists = probe !== undefined ? probe.exists(path) : existsSync(path)
+  } catch { exists = false }
+  if (!exists) return { file, state: 'create', bytes: data.byteLength, sha256: sha }
+  let disk: Buffer
+  try {
+    disk = probe !== undefined ? probe.read(path) : readFileSync(path)
+  } catch {
+    return { file, state: 'create', bytes: data.byteLength, sha256: sha }
+  }
+  if (disk.equals(data)) {
+    return { file, state: 'same', bytes: data.byteLength, sha256: sha, existingBytes: disk.byteLength, existingSha256: createHash('sha256').update(disk).digest('hex') }
+  }
+  return {
+    file,
+    state: 'overwrite',
+    bytes: data.byteLength,
+    sha256: sha,
+    existingBytes: disk.byteLength,
+    existingSha256: createHash('sha256').update(disk).digest('hex'),
+  }
+}
+
+/** 补丁降级码（纯函数）：vendor 拒带（超限）且自采也失败 = 补丁未随卡 → PATCH_TOO_LARGE；
+ * 补丁照常携带（含 gzip/分块）与非 git 仓 = undefined（无降级）。 */
+export function patchDegradationCode(patchBundle: PatchBundle | null, finalPatch: string): FailCode | undefined {
+  if (patchBundle !== null && patchBundle.truncated && finalPatch === '') return 'PATCH_TOO_LARGE'
+  return undefined
+}
+
+/** 官方代价投影降级码（纯函数）：报告无 projection 字段 = 官方投影不可达 → TOKEN_METER_UNAVAILABLE */
+export function meterUnavailableCode(report: ContexthealthReport | undefined): FailCode | undefined {
+  return report !== undefined && report.projection === undefined ? 'TOKEN_METER_UNAVAILABLE' : undefined
+}
+
+// ---------------------------------------------------------------------------
+// 0.3-P0b 撤销台账（v3/undo.jsonl）：push 全链路留痕 + 撤销/续接动作落账。
+// 形态复用 v3-store（同目录 <HANDOFF_HOME>/v3/、tmp+rename 原子追加、8MB 尺寸闸、
+// 坏行跳过计数、fail-open——台账故障绝不拦 push/取件/续接主流程）。
+// 边界：本模块只做行级形态闸 + IO；语义编排（回滚哪些文件、闸序）在 undoPushHandoff。
+// ---------------------------------------------------------------------------
+
+/** 撤销台账文件名（位于 v3/ 下，与 receipts/team/devices/ackflow 同级） */
+export const UNDO_LEDGER_FILE = 'undo.jsonl'
+
+/** 台账行 kind 闭集：push=真实寄存留痕 / undo=回滚留痕 / clear-continue=原地清空续接 /
+ * continue-new=新会话续接（0.3-P0a 两路径同账留痕） */
+export const UNDO_KINDS = ['push', 'undo', 'clear-continue', 'continue-new'] as const
+export type UndoKind = (typeof UNDO_KINDS)[number]
+
+/** 台账行（全 JsonValue 扁平字段，type 别名过 defineTool 契约） */
+export type PushUndoRecord =
+  | { kind: 'push'; at: string; id: string; files: string[] }
+  | { kind: 'undo'; at: string; id: string; removed: string[] }
+  | { kind: 'clear-continue'; at: string; id: string; safetyCardId: string }
+  | { kind: 'continue-new'; at: string; id: string; sessionId: string }
+
+/** 台账路径：<HANDOFF_HOME>/v3/undo.jsonl（dir 优先 → HANDOFF_HOME → ~/.handoff） */
+export function undoLedgerPath(dir?: string): string {
+  return join(v3Dir(dir), UNDO_LEDGER_FILE)
+}
+
+/** 单行文本消毒（stripControlChars 同源：剥 ANSI/OSC/控制字符，再压空白掐超长） */
+function cleanUndoText(raw: unknown, max: number): string {
+  if (typeof raw !== 'string') return ''
+  return stripControlChars(raw).replace(/\s+/g, ' ').trim().slice(0, max)
+}
+
+/** 台账行形态闸：kind 闭集 + 必填字段合法；不做半吊子落账（非法行拒收） */
+function normalizeUndoRecord(raw: unknown): PushUndoRecord | null {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const o = raw as Record<string, unknown>
+  const kind = o['kind']
+  if (typeof kind !== 'string' || !(UNDO_KINDS as readonly string[]).includes(kind)) return null
+  const at = cleanUndoText(o['at'], 40)
+  const id = cleanUndoText(o['id'], MAX_ID_CHARS)
+  if (at === '' || id === '') return null
+  const nameList = (v: unknown): string[] | null => {
+    if (!Array.isArray(v)) return null
+    const names = v.slice(0, 32).map((x) => cleanUndoText(x, 200)).filter((x) => x !== '')
+    return names
+  }
+  if (kind === 'push') {
+    const files = nameList(o['files'])
+    if (files === null) return null
+    return { kind, at, id, files }
+  }
+  if (kind === 'undo') {
+    const removed = nameList(o['removed'])
+    if (removed === null) return null
+    return { kind, at, id, removed }
+  }
+  if (kind === 'clear-continue') {
+    const safetyCardId = cleanUndoText(o['safetyCardId'], MAX_ID_CHARS)
+    if (safetyCardId === '') return null
+    return { kind, at, id, safetyCardId }
+  }
+  const sessionId = cleanUndoText(o['sessionId'], 200)
+  if (sessionId === '') return null
+  return { kind: 'continue-new', at, id, sessionId }
+}
+
+export type UndoAppendResult =
+  | { ok: true; path: string; bytes: number }
   | { ok: false; error: string }
+
+/**
+ * 追加一条撤销台账行（tmp + rename 原子替换，v3-store 同款）：目录不存在自动建；
+ * 尺寸闸超限拒收（不截断、不半写）；任何失败 fail-open——调用方主流程绝不被台账拦住。
+ */
+export function appendUndoRecord(record: unknown, dir?: string): UndoAppendResult {
+  try {
+    const clean = normalizeUndoRecord(record)
+    if (clean === null) return { ok: false, error: '撤销台账追加失败：形态非法（kind 须在 push/undo/clear-continue/continue-new 闭集内且必填字段合法）' }
+    const file = undoLedgerPath(dir)
+    try { mkdirSyncSafe(v3Dir(dir)) } catch (e) {
+      return { ok: false, error: `撤销台账追加失败：${readableError(e)}` }
+    }
+    let existing = ''
+    try {
+      if (statSync(file).size > V3_FILE_MAX_BYTES) throw new Error('台账文件超过尺寸上限')
+      existing = readFileSync(file, 'utf-8')
+    } catch (e) {
+      if ((e as { code?: unknown })?.code !== 'ENOENT') throw e
+    }
+    const line = `${JSON.stringify(clean)}\n`
+    const content = existing === '' || existing.endsWith('\n') ? existing + line : `${existing}\n${line}`
+    const bytes = Buffer.byteLength(content, 'utf-8')
+    if (bytes > V3_FILE_MAX_BYTES) throw new Error('追加后台账超过尺寸上限')
+    const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`
+    try {
+      writeFileSync(tmp, content, 'utf-8')
+      renameSync(tmp, file)
+    } catch (e) {
+      try { rmSync(tmp, { force: true }) } catch { /* 尽力清临时件 */ }
+      throw e
+    }
+    return { ok: true, path: file, bytes }
+  } catch (e) {
+    return { ok: false, error: `撤销台账追加失败：${readableError(e)}` }
+  }
+}
+
+/** 目录创建（防御包装：existsSync 探测 + mkdir 一次，失败上抛由调用方归类） */
+function mkdirSyncSafe(dir: string): void {
+  if (existsSync(dir)) return
+  mkdirSync(dir, { recursive: true })
+}
+
+export type UndoLoadResult =
+  | { ok: true; records: PushUndoRecord[]; skipped: number; path: string }
+  | { ok: false; error: string }
+
+/** 读取撤销台账（坏行跳过计数；文件不存在 = ok:true + 空，不是错误） */
+export function loadUndoRecords(dir?: string): UndoLoadResult {
+  try {
+    const path = undoLedgerPath(dir)
+    let lines: string[]
+    try {
+      if (statSync(path).size > V3_FILE_MAX_BYTES) throw new Error('台账文件超过尺寸上限')
+      lines = readFileSync(path, 'utf-8').split(/\r?\n/).filter((line) => line.trim() !== '')
+    } catch (e) {
+      if ((e as { code?: unknown })?.code === 'ENOENT') return { ok: true, records: [], skipped: 0, path }
+      throw e
+    }
+    const records: PushUndoRecord[] = []
+    let skipped = 0
+    for (const line of lines) {
+      let raw: unknown
+      try { raw = JSON.parse(line) } catch { skipped++; continue }
+      const clean = normalizeUndoRecord(raw)
+      if (clean === null) { skipped++; continue }
+      records.push(clean)
+    }
+    return { ok: true, records, skipped, path }
+  } catch (e) {
+    return { ok: false, error: `撤销台账读取失败：${readableError(e)}` }
+  }
+}
+
+/**
+ * push 成功后的写侧留痕（fail-open）：真实寄存成功即追加 kind='push' 行，
+ * 记录本次观测到的随卡文件名清单（<id>.md / .patch* / .envelope.json / .hippo.jsonl）。
+ * 台账故障只进 note 附注，绝不影响寄存结果——辅助面异常绝不拦真实动作。
+ */
+function recordPushLedger(id: string, at: string, files: string[], dir?: string): string {
+  const appended = appendUndoRecord({ kind: 'push', at, id, files }, dir)
+  return appended.ok ? '' : `撤销台账留痕失败（fail-open，寄存不受影响）：${appended.error}`
+}
+
+/** 枚举一张卡在 pending/ 的全部随卡残留（<id>.* 前缀 + 仅普通文件，字典序）。
+ * 这是 undo 的回滚口径：寄存写入面（卡/信封/补丁/蒸馏侧车）全部以卡 id 命名，
+ * 按前缀枚举 = 「本次写入的 pending 文件」的完整闭包，不漏台账缺行的侧车。 */
+export function pendingResidueOf(id: string, dir?: string): string[] {
+  try {
+    const pend = pendingDir(dir)
+    return readdirSync(pend)
+      .filter((f) => (f === `${id}.md` || f.startsWith(`${id}.`)))
+      .filter((f) => { try { return statSync(join(pend, f)).isFile() } catch { return false } })
+      .sort()
+  } catch {
+    return []
+  }
+}
+
+/** push 撤销返回面（type 别名过 defineTool 的 JsonValue 契约） */
+export type PushUndoResult =
+  | {
+      ok: true
+      action: 'undo'
+      id: string
+      /** 已删除的 pending/ 随卡文件名（<id>.* 全家） */
+      removed: string[]
+      ledger: string
+      /** true = 该卡此前已回滚过（幂等命中）：本次未重复删除 */
+      deduped?: boolean
+      note?: string
+    }
+  | {
+      ok: false
+      action: 'undo'
+      code: FailCode
+      error: string
+      /** 两步确认预告：不带 undoConfirm 首调时回「将删清单」——零删除零副作用 */
+      undoId?: string
+      wouldRemove?: string[]
+    }
+
+/** undo 编排的依赖注入（可脱离真实 HOME 单测；clock 注入保持确定性） */
+export interface PushUndoDeps {
+  /** HANDOFF_HOME 覆盖（缺省真实 ~/.handoff） */
+  dir?: string
+  /** 时钟（缺省真实时间） */
+  clock?: () => Date
+}
+
+/**
+ * push 全链路撤销（0.3-P0b「预览-确认-撤销-留痕」的撤销+留痕补全）：
+ * 回滚一次真实寄存写入 pending/ 的全部随卡文件与台账状态。
+ * 闸序（fail-closed）：
+ * 1. id 形态闸（SAFE_ID 同款）——非法拒绝；
+ * 2. 在场闸——卡必须仍在 pending/（已取件归档的卡不可原地回滚，如实拒绝并给
+ *    restore 出口；两处皆无 = CARD_NOT_FOUND）；
+ * 3. 两步确认——不带 undoConfirm 只回「将删清单 + 不可逆确认文案」，零删除零副作用；
+ * 4. 确认后按 `<id>.*` 前缀枚举逐一删除（逐文件失败如实计数，不隐瞒半删态），
+ *    成功即落 kind='undo' 台账行（回滚留痕）。
+ * 承诺不抛异常：任何失败都以规范值返回。
+ */
+export function undoPushHandoff(
+  args: { undo?: string; undoConfirm?: boolean },
+  deps?: PushUndoDeps,
+): PushUndoResult {
+  const rawId = String(args?.undo ?? '').trim()
+  if (rawId === '') return { ok: false, action: 'undo', code: 'ID_MISSING', error: '撤销缺卡 id：undo 必须指明要回滚哪次寄存（push 返回值里的 id）' }
+  if (rawId.length > MAX_ID_CHARS) {
+    return { ok: false, action: 'undo', code: 'ID_INVALID', error: `非法卡片 id（长度 ${rawId.length} 超上限 ${MAX_ID_CHARS}）：${rawId.slice(0, 48)}…` }
+  }
+  try {
+    assertSafeId(rawId)
+  } catch {
+    return { ok: false, action: 'undo', code: 'ID_INVALID', error: `非法卡片 id（路径穿越形态被拒）：${rawId.slice(0, 48)}` }
+  }
+  const dir = deps?.dir
+  const pend = join(pendingDir(dir), `${rawId}.md`)
+  const cardInPending = (() => { try { return statSync(pend).isFile() } catch { return false } })()
+  if (!cardInPending) {
+    const arch = join(archivedDir(dir), `${rawId}.md`)
+    const cardInArchived = (() => { try { return statSync(arch).isFile() } catch { return false } })()
+    if (cardInArchived) {
+      return {
+        ok: false,
+        action: 'undo',
+        code: 'CARD_NOT_FOUND',
+        error: `卡 ${rawId} 已被取件归档（archived/）——撤销只回滚仍待取件的寄存（回滚已消费的卡会抹掉接手方的来路）；如需重新取件请用 handoff_inbox({ action: "restore", id })`,
+      }
+    }
+    // 幂等出口：台账里有本卡的 undo 行且 pending 已无残留 = 之前已回滚过
+    const ledger = loadUndoRecords(dir)
+    const undone = ledger.ok && ledger.records.some((r) => r.kind === 'undo' && r.id === rawId)
+    if (undone) {
+      return {
+        ok: true,
+        action: 'undo',
+        id: rawId,
+        removed: [],
+        ledger: ledger.path,
+        deduped: true,
+        note: '该卡此前已回滚（台账 undo 行在场且 pending 无残留）——本次未重复删除',
+      }
+    }
+    return { ok: false, action: 'undo', code: 'CARD_NOT_FOUND', error: `收件箱无此卡：${rawId}（pending/ 与 archived/ 均无——撤销目标是本机寄存的待取件卡）` }
+  }
+  const residue = pendingResidueOf(rawId, dir)
+  if (residue.length === 0) {
+    return { ok: false, action: 'undo', code: 'UNKNOWN', error: `卡 ${rawId}.md 在场但随卡文件枚举为空（pending 目录读不出？）——保守拒绝，不盲删` }
+  }
+  // 两步确认（覆盖性动作，先例 envbackup apply / handoff_absorb）：首调只预告，零删除
+  if (args?.undoConfirm !== true) {
+    return {
+      ok: false,
+      action: 'undo',
+      code: 'CONFIRM_REQUIRED',
+      undoId: rawId,
+      wouldRemove: residue,
+      error: `撤销是删除性动作，两步确认：将为卡 ${rawId} 删除 pending/ 随卡文件 ${residue.length} 份（${residue.join('、')}）。删除后本次寄存彻底消失（不可恢复；补丁/信封随卡同删）。确认执行请再次调用并带 undoConfirm: true。`,
+    }
+  }
+  // 确认后执行：逐一删除 + 逐文件失败如实计数（半删态不粉饰）
+  const removed: string[] = []
+  const failed: Array<{ file: string; error: string }> = []
+  for (const name of residue) {
+    try {
+      rmSync(join(pendingDir(dir), name))
+      removed.push(name)
+    } catch (e) {
+      failed.push({ file: name, error: readableError(e) })
+    }
+  }
+  if (removed.length === 0) {
+    return {
+      ok: false,
+      action: 'undo',
+      code: 'UNKNOWN',
+      error: `撤销未删除任何文件（卡 ${rawId}，${residue.length} 份全部失败，残留原样保留）：${failed.map((f) => `${f.file}（${f.error}）`).join('、')}`,
+    }
+  }
+  const at = (deps?.clock ?? (() => new Date()))().toISOString()
+  const appended = appendUndoRecord({ kind: 'undo', at, id: rawId, removed }, dir)
+  const notes: string[] = []
+  if (failed.length > 0) notes.push(`${failed.length} 份删除失败（残留原样保留）：${failed.map((f) => `${f.file}（${f.error}）`).join('、')}`)
+  if (!appended.ok) notes.push(`撤销台账留痕失败（fail-open，删除不受影响）：${appended.error}`)
+  return {
+    ok: true,
+    action: 'undo',
+    id: rawId,
+    removed,
+    ledger: appended.ok ? appended.path : undoLedgerPath(dir),
+    ...(notes.length > 0 ? { note: notes.join('；') } : {}),
+  }
+}
+
+/** 只读探测签名密钥（dry 专用）：绝不生成（loadOrCreateSigningKey 缺钥会写盘）。
+ * 形态闸与 signing.ts 读侧同口径；坏形态按无钥处理（真实寄存同样宁可不签）。 */
+function readSigningKeyIfPresent(dir?: string): { keyId: string; secret: string } | null {
+  try {
+    const p = signingKeyPath(dir)
+    if (!existsSync(p)) return null
+    const raw = JSON.parse(readFileSync(p, 'utf-8')) as unknown
+    if (raw === null || typeof raw !== 'object') return null
+    const keyId = (raw as Record<string, unknown>)['keyId']
+    const secret = (raw as Record<string, unknown>)['secret']
+    if (typeof keyId === 'string' && keyId !== '' && typeof secret === 'string' && secret.length >= 64) {
+      return { keyId, secret }
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
+/** 首次使用判定（只读）：本机收件箱 pending/ 与 archived/ 全空 = 从未交接过。
+ * 枚举失败按非首次处理（引导是增益，绝不因读取故障改变主流程）。 */
+function isFirstHandoff(dir?: string): boolean {
+  try {
+    if (listPendingReport(dir).cards.length > 0) return false
+    if (listArchivedReport(dir).cards.length > 0) return false
+    return true
+  } catch {
+    return false
+  }
+}
 
 /** 确定性兜底：事件流事实 → 六段正文草稿（中文，证据一律 HISTORY_REPORTED） */
 export function factsToSections(facts: SessionFacts, skipped: boolean, note: string): CardSections {
@@ -973,6 +1740,23 @@ export function inheritParentRemaining(parentId: string, dir?: string): { prefix
  * 防御式取 ctx.root?.tokenMeter）——官方代价投影直读；缺席即投影「不可达」诚实两态。
  */
 export function pushHandoff(session: unknown, args: PushArgs, opts?: { dir?: string; extras?: Record<string, unknown>; tokenMeter?: unknown }): PushResult {
+  // dry=false 时 impl 恒走真实寄存分支，返回面必为 PushResult（类型收窄由本边界负责）
+  return pushHandoffImpl(session, args, opts, false) as PushResult
+}
+
+/**
+ * dry 预演（0.27 支柱②功能7）：与 pushHandoff 完全同管线（同一兜底、同一密钥闸、
+ * 同一空壳闸、同一物质层采集），但零落盘——不写卡/信封/补丁/侧车、不生成签名密钥、
+ * 不记生命周期事件；返回「本来会写什么」逐文件三态预告（将新建/将覆盖/将相同，
+ * 覆盖时明示覆盖掉什么）与首次使用引导。真实寄存 = 去掉 dry 重传同一调用。
+ */
+export function pushHandoffDry(session: unknown, args: PushArgs, opts?: { dir?: string; extras?: Record<string, unknown>; tokenMeter?: unknown }): PushDryResult {
+  return pushHandoffImpl(session, args, opts, true) as PushDryResult
+}
+
+/** 寄存核心实现：dry=false 真实落盘（行为与 0.26 逐字一致）；dry=true 走到 writeCard
+ * 前的每一步完全相同，只在写盘位换成「计划不写」。 */
+function pushHandoffImpl(session: unknown, args: PushArgs, opts: { dir?: string; extras?: Record<string, unknown>; tokenMeter?: unknown } | undefined, dry: boolean): PushResult | PushDryResult {
   try {
     const probe = probeSessionEvents(session)
     const facts = probe.skipped
@@ -1076,10 +1860,13 @@ ${honest}`
       const fcNote = fc !== undefined && fc.stamp.verdict === 'blocked' && fc.note !== '' ? fc.note : ''
       const fcDetail = fcNote !== '' ? `；${fcNote}` : ''
       // 死亡地图：写侧拒收进生命周期事件层（target 用标题，detail 不落密钥值只落规则名；
-      // fcDetail 的掩码预览与拒收反馈同款口径，无密钥值本体）
-      recordLifecycleEvent({ stage: 'write', reason: 'secret_gate', target: scalar(args.title, '') || 'untitled', detail: `${secretHits.length} hits：${secretHits.map((h) => `${h.rule}@${h.section}`).join('；')}${fcDetail}` }, opts?.dir)
+      // fcDetail 的掩码预览与拒收反馈同款口径，无密钥值本体）。dry 预演零落盘：不记事件
+      if (!dry) {
+        recordLifecycleEvent({ stage: 'write', reason: 'secret_gate', target: scalar(args.title, '') || 'untitled', detail: `${secretHits.length} hits：${secretHits.map((h) => `${h.rule}@${h.section}`).join('；')}${fcDetail}` }, opts?.dir)
+      }
       return {
         ok: false,
+        code: 'SECRET_GATE',
         error: `密钥闸：发现 ${secretHits.length} 处疑似密钥——${detail}。请 redact 后重试；确要带密寄存，传 allowSecrets: true（旁路会留痕）。${fcNote !== '' ? `\n拒收诊断：${fcNote}` : ''}`,
       }
     }
@@ -1104,10 +1891,13 @@ ${honest}`
       })
       const fcNote = fc !== undefined && fc.stamp.verdict === 'blocked' && fc.note !== '' ? fc.note : ''
       const fcDetail = fcNote !== '' ? `；${fcNote}` : ''
-      // 死亡地图：空壳拒收也是写侧事件（噪音治理的归因数据源）
-      recordLifecycleEvent({ stage: 'write', reason: 'skeleton_gate', target: scalar(args.title, '') || 'untitled', detail: `六段全兜底占位且未手写${fcDetail}` }, opts?.dir)
+      // 死亡地图：空壳拒收也是写侧事件（噪音治理的归因数据源）。dry 预演零落盘：不记事件
+      if (!dry) {
+        recordLifecycleEvent({ stage: 'write', reason: 'skeleton_gate', target: scalar(args.title, '') || 'untitled', detail: `六段全兜底占位且未手写${fcDetail}` }, opts?.dir)
+      }
       return {
         ok: false,
+        code: 'NO_COMPACTABLE_RANGE',
         error: `空壳卡守门：六段全是兜底占位文本（无会话环境且六段均未手写）。请按 /handoff 纪律亲手蒸馏六段后重试；确要寄存空壳卡（如「无在途工作」声明），传 confirmSkeleton: true。${fcNote !== '' ? `\n拒收诊断：${fcNote}` : ''}`,
       }
     }
@@ -1201,6 +1991,70 @@ ${honest}`
     } catch (e) {
       v1Note = `开放交接卡 v1 异常（fail-open，出卡不受影响）：${readableError(e)}`
     }
+    // ── dry 预演出口（0.27 支柱②功能7）：与真实寄存同管线走到这里，只计划、零写盘 ──
+    // 卡面将写内容 = renderCard(card)（与 core writeCard 落盘字节逐字一致）；补丁边车与
+    // 信封按同口径计划。不写卡、不写边车、不生成签名密钥、不跑蒸馏 CLI、不记生命周期。
+    const cardMarkdown = renderCard(card)
+    const cardBytes = Buffer.from(cardMarkdown, 'utf-8')
+    if (dry) {
+      const plan = finalPatch !== '' ? planPatchSidecar(card.id, finalPatch) : undefined
+      const wouldWrite: DryWriteRow[] = [dryWriteState(`${card.id}.md`, cardBytes, undefined, opts?.dir)]
+      if (plan !== undefined) {
+        for (const item of plan.items) wouldWrite.push(dryWriteState(item.file, item.data, undefined, opts?.dir))
+      }
+      // 信封计划：dry 不生成签名密钥（loadOrCreateSigningKey 缺钥会写盘）——只读探测定形态
+      const key = readSigningKeyIfPresent(opts?.dir)
+      const patchInfoPlan: PatchInfo | undefined = plan === undefined
+        ? undefined
+        : plan.format === 'gzip-chunked'
+          ? { bytes: finalPatchBytes, truncated: false, sidecar: true, patchFormat: 'gzip', chunks: plan.chunks }
+          : plan.format === 'gzip'
+            ? { bytes: finalPatchBytes, truncated: false, sidecar: true, patchFormat: 'gzip' }
+            : { bytes: finalPatchBytes, truncated: false, sidecar: true }
+      const envPlan = buildEnvelope(card, {
+        ...(patchInfoPlan ? { patch: patchInfoPlan } : {}),
+        ...(patchBundle !== null && patchBundle.untracked.length > 0 ? { untracked: patchBundle.untracked } : {}),
+        host: { hostname: hostname(), platform: process.platform },
+        ...testHint(cwd),
+        ...(typeof args.supersedes === 'string' && args.supersedes.trim() !== '' ? { supersedes: args.supersedes.trim() } : {}),
+        // 真实寄存是落卡回读算 sha——dry 用「将写内容」同字节计算，等价
+        cardSha256: createHash('sha256').update(cardBytes).digest('hex'),
+      })
+      const envBytes = Buffer.from(JSON.stringify(key === null ? envPlan : signEnvelope(envPlan as unknown as Record<string, unknown>, key)), 'utf-8')
+      wouldWrite.push(dryWriteState(`${card.id}.envelope.json`, envBytes, undefined, opts?.dir))
+      const conditional = [
+        DICTS.zh['dryNoteConditional'] ?? '',
+        key === null ? (DICTS.zh['dryNoteEnvelopeSigAbsent'] ?? '') : (DICTS.zh['dryNoteEnvelopeSigPresent'] ?? ''),
+      ].filter(Boolean)
+      const surfaced = [
+        patchDegradationCode(patchBundle, finalPatch),
+        ...(contextHealth.level === 'warn' || contextHealth.level === 'critical' ? [meterUnavailableCode(contextHealth)] : []),
+      ].filter((c): c is FailCode => c !== undefined)
+      return {
+        ok: true,
+        dry: true,
+        id: card.id,
+        sections: {
+          goal: sections.goal,
+          files: sections.files,
+          done: sections.done,
+          remaining: sections.remaining,
+          stopped: sections.stopped,
+          warnings: sections.warnings,
+          ...(sections.suggested !== undefined ? { suggested: sections.suggested } : {}),
+        },
+        anchor,
+        coverage,
+        wouldWrite,
+        conditional,
+        guide: DICTS.zh['dryGuide'] ?? '',
+        ...(surfaced.length > 0 ? { warnings: surfaced } : {}),
+        skipped: probe.skipped,
+        note: [probe.note, ...truncated, ...relayNotes].filter(Boolean).join('；'),
+      }
+    }
+    // 首次使用判定（0.27 功能7）须在 writeCard 之前：落卡后 pending 必有本卡，判定恒假
+    const firstUse = isFirstHandoff(opts?.dir)
     const path = writeCard(card, opts?.dir)
     // 物质层第二文件：补丁边车（密钥闸已扫过增补全文；打包管线按尺寸选纯文本/gzip/分块——
     // 超 512KB 不再整份拒带，先压缩、仍超则 480KB 分块，最需要带的时刻也带得走）
@@ -1274,10 +2128,42 @@ ${honest}`
     } catch (e) {
       distillNote = `记忆蒸馏生产端异常（fail-open，出卡不受影响）：${readableError(e)}`
     }
+    // 撤销台账留痕（0.3-P0b）：真实寄存成功即追加 kind='push' 行（本次观测到的随卡
+    // 文件名清单）。回滚口径以 pending 内 `<id>.*` 前缀枚举为准（pendingResidueOf），
+    // 台账 files[] 是写侧观测存照；fail-open——台账故障只进 note，绝不影响寄存结果
+    const ledgerFiles = [`${card.id}.md`]
+    if (patchInfo !== undefined && patchInfo.sidecar === true && finalPatch !== '') {
+      // 命名与 writePatchSidecar 同源：纯文本 .patch / gzip 单块 .patch.gz / 分块 .patch.NNN.gz
+      //（PatchInfo 口径：patchFormat='gzip' 且 chunks>1 = 分块，chunks≤1 = 单块，缺席 = 纯文本）
+      if (patchInfo.patchFormat === 'gzip' && (patchInfo.chunks ?? 0) > 1) {
+        const chunkNames: string[] = []
+        try {
+          const plan = planPatchSidecar(card.id, finalPatch)
+          for (const item of plan.items) chunkNames.push(item.file)
+        } catch { /* 计划失败：只记卡与信封，如实缺行 */ }
+        for (const n of chunkNames) if (!ledgerFiles.includes(n)) ledgerFiles.push(n)
+      } else if (patchInfo.patchFormat === 'gzip') {
+        ledgerFiles.push(`${card.id}.patch.gz`)
+      } else {
+        ledgerFiles.push(`${card.id}.patch`)
+      }
+    }
+    if (envelopeNote === '') ledgerFiles.push(`${card.id}.envelope.json`)
+    try {
+      const hippoPath = join(pendingDir(opts?.dir), `${card.id}${HIPPO_SIDECAR_SUFFIX}`)
+      if (existsSync(hippoPath)) ledgerFiles.push(`${card.id}${HIPPO_SIDECAR_SUFFIX}`)
+    } catch { /* 探测失败：如实缺行 */ }
+    const ledgerNote = recordPushLedger(card.id, card.pushed_at, ledgerFiles, opts?.dir)
     const bypassNote = secretHits.length > 0 && args.allowSecrets === true
       ? `密钥闸旁路留痕：${secretHits.map((h) => `${h.rule}@${h.section}`).join('；')}`
       : ''
-    const note = [probe.note, ...truncated, ...patchNotes, ...relayNotes, envelopeNote, distillNote, v1Note, bypassNote, skeleton ? '空壳卡（已确认寄存）' : ''].filter(Boolean).join('；')
+    const note = [probe.note, ...truncated, ...patchNotes, ...relayNotes, envelopeNote, distillNote, v1Note, ledgerNote, bypassNote, skeleton ? '空壳卡（已确认寄存）' : ''].filter(Boolean).join('；')
+    // 降级原因码（0.27 功能5）：物质层/核验有实际损失但不拦寄存时如实带出——
+    // 补丁超限未随卡 → PATCH_TOO_LARGE；官方代价投影不可达（预警随结果带出时）→ TOKEN_METER_UNAVAILABLE
+    const surfaced: FailCode[] = [
+      patchDegradationCode(patchBundle, finalPatch),
+      ...(contextHealth.level === 'warn' || contextHealth.level === 'critical' ? [meterUnavailableCode(contextHealth)] : []),
+    ].filter((c): c is FailCode => c !== undefined)
     return {
       ok: true,
       id: card.id,
@@ -1289,11 +2175,14 @@ ${honest}`
       ...(typeof args.supersedes === 'string' && args.supersedes.trim() !== '' ? { supersedes: args.supersedes.trim() } : {}),
       ...(skeleton ? { skeleton: true } : {}),
       ...(secretHits.length > 0 && args.allowSecrets === true ? { secretsBypass: secretHits.map((h) => h.rule) } : {}),
+      ...(surfaced.length > 0 ? { warnings: surfaced } : {}),
+      // 首次使用引导（0.27 功能7）：本机收件箱全空（从未交接过）时随结果返回（只读判定）
+      ...(firstUse ? { guide: DICTS.zh['pushGuideFirstUse'] ?? '' } : {}),
       // 上下文预警旁证：仅 warn/critical 随结果带出（写侧旁证与缓存，呈现走 GET state）
       ...(contextHealth.level === 'warn' || contextHealth.level === 'critical' ? { contextHealth } : {}),
     }
   } catch (e) {
-    return { ok: false, error: readableError(e) }
+    return failValue('UNKNOWN', readableError(e))
   }
 }
 
@@ -1314,7 +2203,7 @@ export type HandoffPreview =
       skipped: boolean
       note: string
     }
-  | { ok: false; error: string }
+  | { ok: false; code: FailCode; error: string }
 
 export function buildHandoffPreview(session: unknown, opts?: { cwd?: string }): HandoffPreview {
   try {
@@ -1350,7 +2239,7 @@ export function buildHandoffPreview(session: unknown, opts?: { cwd?: string }): 
       note: probe.note,
     }
   } catch (e) {
-    return { ok: false, error: readableError(e) }
+    return failValue('UNKNOWN', readableError(e))
   }
 }
 
@@ -1368,7 +2257,7 @@ export interface InboxItem {
 
 export type InboxListResult =
   | { ok: true; action: 'list'; cards: InboxItem[]; skipped: number }
-  | { ok: false; error: string }
+  | { ok: false; code: FailCode; error: string }
 
 /** 列出 pending 待取件（新→旧），只读不消费；坏卡跳过并计数（skipped），不再静默 */
 export function inboxList(opts?: { dir?: string }): InboxListResult {
@@ -1385,7 +2274,7 @@ export function inboxList(opts?: { dir?: string }): InboxListResult {
     }))
     return { ok: true, action: 'list', cards, skipped: report.skipped.length }
   } catch (e) {
-    return { ok: false, error: readableError(e) }
+    return failValue(classifyFailure(e), readableError(e))
   }
 }
 
@@ -1413,7 +2302,7 @@ export type HistoryItem = {
 
 export type InboxHistoryResult =
   | { ok: true; action: 'history'; cards: HistoryItem[]; total: number; project?: string; cwd?: string }
-  | { ok: false; error: string }
+  | { ok: false; code: FailCode; error: string }
 
 /**
  * 卡链检索：按 project 或 cwd 查 archived/ 已归档卡（复用 core listArchivedReport，
@@ -1453,7 +2342,7 @@ export function inboxHistory(opts?: { dir?: string; project?: string; cwd?: stri
       ...(cwd !== '' ? { cwd } : {}),
     }
   } catch (e) {
-    return { ok: false, error: readableError(e) }
+    return failValue(classifyFailure(e), readableError(e))
   }
 }
 
@@ -1498,16 +2387,18 @@ export type InboxLoadResult =
       hippoWarn?: string
       /** 延续回执落账说明（0.26 取件即回执）：生成成功/失败的诚实附注；回执卡自身被取件不再产出二次回执，缺省 */
       receiptNote?: string
+      /** 取件核验降级码（0.27 功能5）：信封验签失败 → SIGNATURE_MISMATCH；git 核验冲突 → GIT_DRIFT；顺利缺省 */
+      warnings?: FailCode[]
     }
-  | { ok: false; error: string }
+  | { ok: false; code: FailCode; error: string }
 
 /** 取件（消费即弃）：pending → archived，附 verifyGit 的 MISMATCH/UNAVAILABLE 警告 */
 export function inboxLoad(id: string, opts?: { dir?: string }): InboxLoadResult {
   const trimmed = (id ?? '').trim()
-  if (trimmed === '') return { ok: false, error: 'id 不能为空' }
+  if (trimmed === '') return failValue('ID_MISSING', 'id 不能为空')
   // 超长 id 早拒：SAFE_ID 形态不限长度，500 字符合法形态 id 会把全长回显进错误文案
   if (trimmed.length > MAX_ID_CHARS) {
-    return { ok: false, error: `非法卡片 id（长度 ${trimmed.length} 超上限 ${MAX_ID_CHARS}）：${trimmed.slice(0, 48)}…` }
+    return failValue('ID_INVALID', `非法卡片 id（长度 ${trimmed.length} 超上限 ${MAX_ID_CHARS}）：${trimmed.slice(0, 48)}…`)
   }
   try {
     // 卡面哈希要在 loadCard 搬走 .md 之前取（load 后文件在 archived/，内容相同但口径以取件瞬间为准）
@@ -1649,10 +2540,16 @@ export function inboxLoad(id: string, opts?: { dir?: string }): InboxLoadResult 
     if (distill.state === 'moved') out.hippoPath = distill.path
     else if (distill.state === 'move-failed') out.hippoWarn = distill.error
     if (receiptNote !== undefined) out.receiptNote = receiptNote
+    // 取件核验降级码（0.27 功能5）：有实际核验异常但不拦取件时如实带出——
+    // 信封验签失败 → SIGNATURE_MISMATCH；git 核验冲突 → GIT_DRIFT（人话文案按 code 取）
+    const loadWarnings: FailCode[] = []
+    if (out.sig === 'tampered') loadWarnings.push('SIGNATURE_MISMATCH')
+    if (out.mismatches.length > 0) loadWarnings.push('GIT_DRIFT')
+    if (loadWarnings.length > 0) out.warnings = loadWarnings
     return out
   } catch (e) {
-    // core 层中文错误（收件箱无此待取件等）原样透传；系统错误包中文口径
-    return { ok: false, error: readableError(e) }
+    // core 层中文错误（收件箱无此待取件等）原样透传并归类成稳定 code；系统错误包中文口径
+    return failValue(classifyFailure(e), readableError(e))
   }
 }
 
@@ -1674,7 +2571,7 @@ export type ContextEvent = {
 
 export type ContextReadResult =
   | { ok: true; session: string; available: number; events: ContextEvent[]; note?: string }
-  | { ok: false; error: string }
+  | { ok: false; code: FailCode; error: string }
 
 /** 从一条事件里抽可读原文（形状容忍，零推断）：用户消息取 content[].text，
  * 工具调用取 command/file_path，结果取 output/result/content；拿不到回空串。 */
@@ -1719,18 +2616,18 @@ function eventTextOf(ev: unknown): string {
  * 默认（n<=0）由调用方不触发本函数；本函数是显式授权后的唯一原文出口。
  */
 export function readSessionContext(session: unknown, n: number, upperBound?: number): ContextReadResult {
-  if (!Number.isInteger(n) || n <= 0) return { ok: false, error: `with-context 必须是正整数（收到 ${String(n)}）` }
-  if (n > MAX_CONTEXT_EVENTS) return { ok: false, error: `单次回读上限 ${MAX_CONTEXT_EVENTS} 条（收到 ${n}）——请缩小范围分次读` }
+  if (!Number.isInteger(n) || n <= 0) return failValue('CONTEXT_RANGE_INVALID', `with-context 必须是正整数（收到 ${String(n)}）`)
+  if (n > MAX_CONTEXT_EVENTS) return failValue('CONTEXT_RANGE_INVALID', `单次回读上限 ${MAX_CONTEXT_EVENTS} 条（收到 ${n}）——请缩小范围分次读`)
   const probe = probeSessionEvents(session)
   if (probe.skipped || session === null || session === undefined) {
-    return { ok: false, error: `源会话事件流不可读：${probe.note || '会话缺席'}——回读失败，卡内指针保持不变` }
+    return failValue('SESSION_UNAVAILABLE', `源会话事件流不可读：${probe.note || '会话缺席'}——回读失败，卡内指针保持不变`)
   }
   const total = probe.events.length
   if (upperBound !== undefined && total < upperBound) {
-    return { ok: false, error: `源会话现有 ${total} 条事件，少于卡片指针的 ${upperBound} 条（会话可能已压缩/截断）——按 seq 回读失败，不编原文` }
+    return failValue('CONTEXT_POINTER_STALE', `源会话现有 ${total} 条事件，少于卡片指针的 ${upperBound} 条（会话可能已压缩/截断）——按 seq 回读失败，不编原文`)
   }
   if (n > total) {
-    return { ok: false, error: `请求回读 ${n} 条，但源会话只有 ${total} 条事件（越界）——请减小 with-context` }
+    return failValue('CONTEXT_OUT_OF_RANGE', `请求回读 ${n} 条，但源会话只有 ${total} 条事件（越界）——请减小 with-context`)
   }
   const start = total - n
   const events: ContextEvent[] = []
@@ -1762,7 +2659,7 @@ export type InboxShowResult =
       /** 授权回读但读不到时的诚实理由（不编、不污染卡面） */
       contextError?: string
     }
-  | { ok: false; error: string }
+  | { ok: false; code: FailCode; error: string }
 
 /** 只读看卡（不消费 pending，不像 load 那样搬去 archived）。withContext<=0 = 默认关，
  * 卡内不产生任何 context 字段；>0 才按指针找源会话、按 seq 有界回读。 */
@@ -1772,14 +2669,14 @@ export function inboxShow(
   opts?: { dir?: string; session?: unknown; lookupSession?: (sessionId: string) => unknown },
 ): InboxShowResult {
   const trimmed = (id ?? '').trim()
-  if (trimmed === '') return { ok: false, error: 'id 不能为空' }
+  if (trimmed === '') return failValue('ID_MISSING', 'id 不能为空')
   if (trimmed.length > MAX_ID_CHARS) {
-    return { ok: false, error: `非法卡片 id（长度 ${trimmed.length} 超上限 ${MAX_ID_CHARS}）：${trimmed.slice(0, 48)}…` }
+    return failValue('ID_INVALID', `非法卡片 id（长度 ${trimmed.length} 超上限 ${MAX_ID_CHARS}）：${trimmed.slice(0, 48)}…`)
   }
   try {
     assertSafeId(trimmed)
   } catch {
-    return { ok: false, error: `非法卡片 id（路径穿越形态被拒）：${trimmed.slice(0, 48)}` }
+    return failValue('ID_INVALID', `非法卡片 id（路径穿越形态被拒）：${trimmed.slice(0, 48)}`)
   }
   let card: ReturnType<typeof parseCardLenient> | undefined
   for (const base of [pendingDir(opts?.dir), archivedDir(opts?.dir)]) {
@@ -1788,7 +2685,7 @@ export function inboxShow(
       break
     } catch { /* 该处没有，试下一处 */ }
   }
-  if (card === undefined) return { ok: false, error: `收件箱无此卡：${trimmed}（pending/ 与 archived/ 均无）` }
+  if (card === undefined) return failValue('CARD_NOT_FOUND', `收件箱无此卡：${trimmed}（pending/ 与 archived/ 均无）`)
   const out: Extract<InboxShowResult, { ok: true }> = {
     ok: true,
     action: 'show',
@@ -1820,9 +2717,589 @@ export function inboxShow(
   return out
 }
 
+// ---------------------------------------------------------------------------
+// 回灌（0.3 旗舰2 结项 F2a）：把人对卡的人工回应经宿主 prompt RPC 投回源会话。
+// 纯函数面在 reply.ts（载荷构造 / 幂等去重 / 失败三态 / 投递闸 / 统一状态）；
+// 本函数只做 IO 编排：读卡 → 幂等去重 → fail-closed 投递闸 → prompt RPC → 落账。
+// 硬纪律：
+// - T8：投递只走宿主 dsh-api-session-controller 的 prompt RPC，绝不直接写任何
+//   会话存储（本插件自己的 ~/.handoff 台账除外）；
+// - 绝不自动触发：每次投递都是显式调用；目标会话被用户手动停止（或带任何显式
+//   停止标记）时拒投并如实回报，等待 confirm: true 显式动作（用户 stop 优先，
+//   对齐 auto-continue v0.21.1 让位语义）；状态/日志读出一律不投（fail-closed）；
+// - 幂等：同卡同文 = 同指纹 = 同回执 id，命中已投递回执即跳过（跨读取器去重）。
+// ---------------------------------------------------------------------------
+
+/** 回灌编排的依赖注入：宿主面（注册表 / 控制器）与时钟 / id 全部可注入，测试零真机 */
+export interface InboxReplyDeps {
+  /** HANDOFF_HOME 覆盖（缺省真实 ~/.handoff） */
+  dir?: string
+  /** 宿主存活会话注册表（投递闸的状态读取源）；缺席 = 状态读不出 → fail-closed 拒投 */
+  sessions?: { get?: (id: string) => unknown }
+  /** 宿主会话控制器（投递通道 prompt RPC）；缺席 = 通道不可达（channel 态失败） */
+  controller?: SessionControllerLike
+  /** 回执归属 who/machine（缺省都取本机 hostname） */
+  who?: string
+  machine?: string
+  /** 投递面标记（工具 handoff_inbox / 面板 panel；落审计回执 reader 字段） */
+  reader?: string
+  /** 时钟（缺省真实时间）；id 生成器（缺省 randomUUID，作 prompt requestId） */
+  clock?: () => Date
+  idgen?: () => string
+}
+
+/** type 别名而非匿名联合：过 defineTool 的 JsonValue 契约（仓内惯例） */
+export type InboxReplyResult =
+  | {
+      ok: true
+      action: 'reply'
+      id: string
+      /** 回复指纹（幂等键 = 审计回执 id） */
+      replyId: string
+      /** 实际投递目标会话 id */
+      targetSession: string
+      /** true = 同文已投递过（幂等去重命中）：未重复投递、未重复落账 */
+      deduped: boolean
+      /** 统一状态（cross-device 六态闭集） */
+      status: DeviceState
+      /** 统一状态字段（extras 形态先走返回值，不改 handoff: 1 卡面语义） */
+      extras: { status: DeviceState; replyId: string; replyAt?: string }
+      /** 投递闸结论：live 放行 / stopped 经显式 confirm 覆盖（override=true 留痕） */
+      gate?: { kind: 'live' | 'stopped'; note?: string; override?: boolean }
+      payloadChars?: number
+      requestId?: string
+      /** 附注（去重台账读不出 / 落账失败等，如实带出不粉饰） */
+      note?: string
+      error?: string
+    }
+  | { ok: false; action: 'reply'; code: FailCode; kind: ReplyFailureKind; error: string }
+
+/** 卡 extras.validUntil 防御式读（时效判定输入；旧卡/外部卡缺席） */
+function validUntilOf(card: { extras?: Record<string, unknown> }): unknown {
+  try {
+    const extras = card.extras
+    return extras !== null && typeof extras === 'object' ? extras['validUntil'] : undefined
+  } catch { return undefined }
+}
+
+/**
+ * 回灌编排（可脱离 cordis 单测）：所有宿主面经 deps 注入。
+ * 失败三态：gate（输入/闸，零投递）/ channel（控制器不可达）/ reject（宿主 RPC 拒绝）。
+ * 承诺不 reject：任何失败都以规范值返回。
+ */
+export async function inboxReply(
+  args: { id?: string; text?: string; confirm?: boolean; session?: string; lang?: 'zh' | 'en' },
+  deps?: InboxReplyDeps,
+): Promise<InboxReplyResult> {
+  const gateFail = (code: FailCode, error: string): InboxReplyResult => ({ ok: false, action: 'reply', code, kind: 'gate', error })
+  const rawId = String(args?.id ?? '').trim()
+  if (rawId === '') return gateFail('ID_MISSING', 'id 不能为空：回灌必须标明回应哪张卡')
+  if (rawId.length > MAX_ID_CHARS) {
+    return gateFail('ID_INVALID', `非法卡片 id（长度 ${rawId.length} 超上限 ${MAX_ID_CHARS}）：${rawId.slice(0, 48)}…`)
+  }
+  try {
+    assertSafeId(rawId)
+  } catch {
+    return gateFail('ID_INVALID', `非法卡片 id（路径穿越形态被拒）：${rawId.slice(0, 48)}`)
+  }
+  const text = sanitizeReplyText(args?.text)
+  if (text === '') {
+    return gateFail('ID_MISSING', '回复正文为空：text 必填（回灌绝不自动触发，没有显式正文就不投递）')
+  }
+  if (text.length > REPLY_TEXT_MAX) {
+    return gateFail('ID_INVALID', `回复正文超限：${text.length} > ${REPLY_TEXT_MAX} chars——请精简后重试`)
+  }
+  // 读卡：pending 优先，archived 兜底——取件归档后依然可以对卡回灌
+  let card: ReturnType<typeof parseCardLenient> | undefined
+  let location = 'missing'
+  for (const [base, loc] of [[pendingDir(deps?.dir), 'pending'], [archivedDir(deps?.dir), 'archived']] as const) {
+    try {
+      card = parseCardLenient(readFileSync(join(base, `${rawId}.md`), 'utf-8'), { filename: `${rawId}.md` })
+      location = loc
+      break
+    } catch { /* 该处没有，试下一处 */ }
+  }
+  if (card === undefined) return gateFail('CARD_NOT_FOUND', `收件箱无此卡：${rawId}（pending/ 与 archived/ 均无）`)
+  // 目标会话：显式指定 > 卡 from.session > extras.contextSource.session；
+  // 都不在 = 无投递目标（外来 harness 卡天然落这里——宿主 RPC 不认外部 id）
+  const extrasObj = card.extras !== null && typeof card.extras === 'object' ? card.extras as Record<string, unknown> : undefined
+  const cs = extrasObj?.['contextSource']
+  const pointerSession = cs !== null && typeof cs === 'object' ? sanitizeReplyLine((cs as Record<string, unknown>)['session']) : ''
+  const fromObj = card.from !== null && typeof card.from === 'object' ? card.from as Record<string, unknown> : {}
+  const targetSession = sanitizeReplyLine(args?.session) || sanitizeReplyLine(fromObj['session']) || pointerSession
+  if (targetSession === '') {
+    return gateFail('ID_MISSING', '卡无源会话指针（from.session 缺席）——回灌无目标；确认目标会话后带 session 显式指定')
+  }
+  const machine = sanitizeReplyLine(deps?.machine) || hostname()
+  const who = sanitizeReplyLine(deps?.who) || machine
+  const clock = deps?.clock ?? (() => new Date())
+  const idgen = deps?.idgen ?? randomUUID
+  // 幂等去重（台账读不出 fail-open：去重面缺席不拦真实投递——辅助面异常绝不拦真实动作；
+  // 附注如实带出「重复投递风险」，绝不假装去重仍在生效）
+  const fingerprint = replyFingerprint(card.id, text)
+  let receipts: ReplyLedgerRow[] = []
+  let note: string | undefined
+  const loaded = loadReceipts(deps?.dir)
+  if (loaded.ok) receipts = loaded.receipts
+  else note = `审计回执台账读不出（幂等去重降级，重复投递风险不隐瞒）：${loaded.error}`
+  const claimsLoaded = loadDeviceStates(deps?.dir)
+  const claims = claimsLoaded.ok ? claimsLoaded.claims : []
+  const statusOf = (extraReceipts?: ReadonlyArray<ReplyLedgerRow>): DeviceState => {
+    const r = deriveCardStatus({
+      cardId: card.id,
+      location,
+      validUntil: validUntilOf(card),
+      receipts: extraReceipts !== undefined ? [...receipts, ...extraReceipts] : receipts,
+      claims,
+    })
+    // id/location 已验，推导必 ok；兜底只报位置事实（archived/delivered），绝不编状态
+    return r.ok ? r.status : location === 'archived' ? 'archived' : 'delivered'
+  }
+  const dup = findDeliveredReply(receipts, fingerprint)
+  if (dup !== null) {
+    const status = statusOf()
+    return {
+      ok: true,
+      action: 'reply',
+      id: card.id,
+      replyId: fingerprint,
+      targetSession,
+      deduped: true,
+      status,
+      extras: { status, replyId: fingerprint, replyAt: dup.when },
+      gate: { kind: 'live', note: 'dedup-hit' },
+      ...(note !== undefined ? { note } : {}),
+    }
+  }
+  // fail-closed 投递闸：状态读不出 / 会话不在场 / 用户停止（缺显式 confirm）一律拒投
+  const registry = deps?.sessions
+  if (registry === undefined || typeof registry.get !== 'function') {
+    return gateFail('REPLY_STATUS_UNREADABLE', '宿主存活会话注册表缺席：目标会话状态读不出——fail-closed 不投递（回灌绝不自动触发，请在会话树确认会话在跑后再试）')
+  }
+  let live: unknown
+  try { live = registry.get(targetSession) ?? undefined } catch { live = undefined }
+  if (live === undefined || live === null) {
+    return gateFail('SESSION_NOT_FOUND', `目标会话不在场：${targetSession}（已关闭或非 DSH 宿主会话——回灌只经宿主 RPC，外部 harness 会话不可投）`)
+  }
+  const verdict = assessReplyGate(live)
+  if (!verdict.ok && verdict.kind === 'unreadable') {
+    return gateFail('REPLY_STATUS_UNREADABLE', `${verdict.reason}——日志/状态读不出就不投递`)
+  }
+  const stoppedOverride = !verdict.ok
+  if (stoppedOverride && args?.confirm !== true) {
+    return gateFail('REPLY_STOPPED', `目标会话已被停止（${verdict.kind === 'stopped' ? verdict.reason : 'unknown'}）：用户手动停止优先，回灌暂缓——确认要打断请带 confirm: true 显式重试，或先恢复会话再投`)
+  }
+  // 通道：控制器缺席 = channel 态失败（诚实降级到复制路径，不静默）
+  const controller = deps?.controller
+  if (controller === undefined || typeof controller.prompt !== 'function') {
+    return { ok: false, action: 'reply', code: 'CONTROLLER_UNAVAILABLE', kind: 'channel', error: '宿主缺会话控制器：回灌通道不可达——请改用复制路径（把回复粘进目标会话输入框），效果相同' }
+  }
+  const lang = args?.lang === 'en' ? 'en' : 'zh'
+  const at = clock().toISOString()
+  const payload = buildReplyPayload({
+    cardId: card.id,
+    text,
+    cardTitle: sanitizeReplyLine(fromObj['title']),
+    sourceAgent: sanitizeReplyLine(fromObj['agent']),
+    who,
+    at,
+    lang,
+  })
+  if (!payload.ok) return gateFail(payload.code, payload.error)
+  const requestId = idgen()
+  try {
+    // prompt 的 @Remote 签名是 (request, signal)——本地直调也要给不中止的 signal
+    await controller.prompt({
+      requestId,
+      sessionId: targetSession,
+      mode: 'queue',
+      content: [{ type: 'text', text: payload.text }],
+    }, new AbortController().signal)
+  } catch (e) {
+    return { ok: false, action: 'reply', code: 'UNKNOWN', kind: 'reject', error: `宿主拒绝了回灌投递：${readableError(e)}（未落账、未写任何会话存储；可修正后重试）` }
+  }
+  // 投递成功才落账：回执 id = 指纹（幂等键），resultRef = 目标会话；
+  // 落账失败 fail-open（投递结果不受影响），附注如实带出
+  const audit = buildReplyReceipt({
+    cardId: card.id,
+    fingerprint,
+    who,
+    machine,
+    reader: sanitizeReplyLine(deps?.reader) || 'handoff_inbox',
+    targetSession,
+    at,
+    confirmOverride: stoppedOverride,
+  })
+  if (audit.ok) {
+    const appended = appendReceipt(audit.receipt, deps?.dir)
+    if (!appended.ok) {
+      note = note === undefined
+        ? `审计回执落账失败（fail-open，投递不受影响）：${appended.error}`
+        : `${note}；审计回执落账失败（fail-open，投递不受影响）：${appended.error}`
+    }
+  } else {
+    note = note === undefined ? `审计回执生成失败（fail-open，投递不受影响）：${audit.error}` : `${note}；审计回执生成失败（fail-open）：${audit.error}`
+  }
+  const status = statusOf(audit.ok ? [audit.receipt] : undefined)
+  return {
+    ok: true,
+    action: 'reply',
+    id: card.id,
+    replyId: fingerprint,
+    targetSession,
+    deduped: false,
+    status,
+    extras: { status, replyId: fingerprint, replyAt: at },
+    gate: stoppedOverride
+      ? { kind: 'stopped', override: true, note: verdict.kind === 'stopped' ? verdict.reason : 'unknown' }
+      : { kind: 'live', ...(verdict.ok && verdict.note !== undefined ? { note: verdict.note } : {}) },
+    payloadChars: payload.chars,
+    requestId,
+    ...(note !== undefined ? { note } : {}),
+  }
+}
+
 /** 会话探测：exec.agent 的 session（dsh-handoff 同款 typeof 防御） */
 function sessionOf(exec: { agent?: Agent } | undefined): unknown {
   return exec?.agent?.session ?? null
+}
+
+// ---------------------------------------------------------------------------
+// 0.3-P0a 两条续接路径（挂在 handoff_inbox 既有工具位，不新增工具名）：
+// ① clear-continue 原地清空续接——/sw-continue 思想的 DSH 诚实实现：
+//    confirm 两步强制 + 先落卡（当前会话先寄存成回退锚点卡，可回退）+ 工作集按卡重置；
+//    插件绝不擦除宿主会话事件流（T8 红线），确认文案明示不可逆风险；
+//    绝不自动触发；当前会话状态读不出 → 保守拒绝（fail-closed）；用户 stop 优先
+//    （对齐 auto-continue v0.21.1 先例，显式 confirm 才可打断）。
+// ② continue-new 新会话注入——compact-relay /handoff 思想：取件指令投进干净的新
+//    会话（宿主控制器 create + prompt RPC，T8 合规）；返回新会话 id 供自动打开
+//    （面板取件路径成功后经 uiWorkspace.openSession 自动切换，既有行为）。
+// ---------------------------------------------------------------------------
+
+/** 续接编排的依赖注入：宿主面（控制器 / 会话对象）与时钟 / id / push 全部可注入，测试零真机 */
+export interface InboxContinueDeps {
+  /** HANDOFF_HOME 覆盖（缺省真实 ~/.handoff） */
+  dir?: string
+  /** 当前会话对象（clear-continue 的闸与先落卡输入；execute 传 exec.agent.session） */
+  session?: unknown
+  /** 宿主会话控制器（continue-new 建会话通道 prompt RPC）；缺席 = channel 态失败 */
+  controller?: SessionControllerLike
+  /** 时钟（缺省真实时间）；id 生成器（缺省 randomUUID，作 prompt requestId） */
+  clock?: () => Date
+  idgen?: () => string
+  /** 寄存实现注入（clear-continue 先落卡；缺省真实 pushHandoff，测试可替身） */
+  push?: (session: unknown, args: PushArgs) => PushResult
+}
+
+/** type 别名而非匿名联合：过 defineTool 的 JsonValue 契约（InboxReplyResult 同款仓内惯例） */
+export type InboxClearContinueResult =
+  | {
+      ok: true
+      action: 'clear-continue'
+      id: string
+      /** 回退锚点卡（先落卡产物）：清空前的会话快照，取件它即可找回清空前的上下文 */
+      safetyCard: { id: string; path: string }
+      /** 续接载荷（注入本轮上下文的完整文本） */
+      payload: string
+      payloadChars: number
+      /** 投递闸结论：live 放行 / stopped 经显式 confirm 覆盖（override=true 留痕） */
+      gate?: { kind: 'live' | 'stopped'; note?: string; override?: boolean }
+      note?: string
+    }
+  | {
+      ok: false
+      action: 'clear-continue'
+      code: FailCode
+      kind: ReplyFailureKind
+      error: string
+      /** 两步确认文案（CONFIRM_REQUIRED 时带：明示不可逆风险 + 将执行什么） */
+      confirmText?: string
+      undoId?: string
+    }
+
+export type InboxContinueNewResult =
+  | {
+      ok: true
+      action: 'continue-new'
+      id: string
+      /** 新建的宿主会话 id（面板路径经 uiWorkspace.openSession 自动打开；工具路径供跳转/记录） */
+      sessionId: string
+      title: string
+      requestId?: string
+      note?: string
+    }
+  | { ok: false; action: 'continue-new'; code: FailCode; kind: ReplyFailureKind; error: string }
+
+/** 卡片六段的防御式读（外来卡/旧卡缺段如实空串，不编内容） */
+function cardSectionText(card: { sections?: unknown }, key: string): string {
+  try {
+    const s = (card as { sections?: Record<string, unknown> }).sections
+    const v = s !== null && typeof s === 'object' ? s[key] : undefined
+    return typeof v === 'string' ? v : ''
+  } catch { return '' }
+}
+
+/** 原地清空续接的两步确认文案（纯函数，zh/en 同构）：不可逆风险必须明示——
+ * 清空后续接以卡内容为唯一工作依据，本会话此前上下文不再作为工作集；
+ * 插件不写宿主事件流（T8），先落的快照卡是唯一的完整回退手段。 */
+export function clearContinueConfirmText(cardId: string, cardTitle: string, lang: 'zh' | 'en'): string {
+  const zh = lang !== 'en'
+  const label = cardTitle !== '' ? `${cardId}「${cardTitle}」` : cardId
+  if (zh) {
+    return [
+      '原地清空续接是覆盖性动作，两步确认（绝不自动触发）：',
+      `将执行——① 先落卡：把当前会话快照寄存为回退锚点卡（可回退）；② 按交接卡 ${label} 重置本会话工作集继续。`,
+      '不可逆风险（明示）：续接以卡内容为唯一工作依据，本会话此前的对话上下文不再作为工作集；插件不擦除宿主会话事件流，先落的快照卡是找回清空前上下文的唯一完整手段。',
+      '确认执行请再次调用并带 confirm: true。',
+    ].join('\n')
+  }
+  return [
+    'In-place clear-continue is destructive and requires two-step confirm (never auto-triggered):',
+    `It will: 1) deposit a snapshot of the current session as a rollback anchor card first; 2) reset this session's working set to handoff card ${label}.`,
+    'Irreversible risk (stated up front): after continuing, the card is the sole working basis and this session\'s prior context is no longer the working set; the plugin never erases the host session event stream — the snapshot card is the only complete way back.',
+    'To proceed, call again with confirm: true.',
+  ].join('\n')
+}
+
+/** 续接载荷构造（确定性纯函数）：头部声明 + 回退锚点 + 目标卡六段 + 续接指令。 */
+export function buildClearContinuePayload(params: {
+  cardId: string
+  cardTitle?: string
+  sourceAgent?: string
+  sections: { goal?: string; files?: string; done?: string; remaining?: string; stopped?: string; warnings?: string }
+  safetyCardId: string
+  at?: string
+  lang?: 'zh' | 'en'
+}): string {
+  const zh = params?.lang !== 'en'
+  const cardId = sanitizeReplyLine(params?.cardId)
+  const title = sanitizeReplyLine(params?.cardTitle)
+  const source = sanitizeReplyLine(params?.sourceAgent)
+  const safety = sanitizeReplyLine(params?.safetyCardId)
+  const at = sanitizeReplyLine(params?.at, 40)
+  const sec = params?.sections ?? {}
+  const head = zh
+    ? [
+        '【原地清空续接 · dsh-takeover】',
+        `本会话按交接卡 ${cardId}${title !== '' ? `「${title}」` : ''}${source !== '' ? `（来自 ${source}）` : ''} 重置工作集继续；此前上下文不再作为工作集（已显式确认）。`,
+        `- 回退锚点：续接前快照卡 ${safety}（~/.handoff/pending/${safety}.md）——要找回清空前的上下文，取件这张快照卡即可。`,
+        '- 边界：插件不擦除宿主会话事件流（只读不写纪律）；物理上下文清理以宿主自身的压缩/清理为准。',
+      ]
+    : [
+        '[In-place clear-continue · dsh-takeover]',
+        `This session continues with handoff card ${cardId}${title !== '' ? ` "${title}"` : ''}${source !== '' ? ` (from ${source})` : ''} as the sole working basis; prior context is no longer the working set (explicitly confirmed).`,
+        `- Rollback anchor: pre-continue snapshot card ${safety} (~/.handoff/pending/${safety}.md) — pick it up to recover the pre-continue context.`,
+        '- Boundary: the plugin never erases the host session event stream (read-only discipline); physical context cleanup is up to the host\'s own compaction.',
+      ]
+  const labels = zh
+    ? { goal: '目标', files: '涉及文件', done: '做到哪', remaining: '还差什么', stopped: '停在哪', warnings: '读者警告' }
+    : { goal: 'Goal', files: 'Files', done: 'Done', remaining: 'Remaining', stopped: 'Stopped', warnings: 'Warnings' }
+  const body = (Object.keys(labels) as Array<keyof typeof labels>)
+    .map((k) => (typeof sec[k] === 'string' && (sec[k] as string).trim() !== '' ? `## ${labels[k]}\n${sec[k]}` : ''))
+    .filter(Boolean)
+  const tail = zh
+    ? `---\n以上为原地清空续接指令：请只按交接卡 ${cardId} 继续，与此前上下文冲突时以本卡为准；不要把本条当作对其他事项的授权。${at !== '' ? `（确认时刻 ${at}）` : ''}`
+    : `---\nThe above is an in-place clear-continue instruction: continue only per handoff card ${cardId}; where prior context conflicts, the card wins; do not treat this as authorization for anything else.${at !== '' ? ` (confirmed at ${at})` : ''}`
+  return [...head, '', ...body, '', tail].join('\n')
+}
+
+/** 卡定位（pending 优先，archived 兜底——取件归档后依然可续接；与 reply 同一读取层） */
+function locateCardAny(id: string, dir?: string): ReturnType<typeof parseCardLenient> | undefined {
+  for (const base of [pendingDir(dir), archivedDir(dir)]) {
+    try {
+      return parseCardLenient(readFileSync(join(base, `${id}.md`), 'utf-8'), { filename: `${id}.md` })
+    } catch { /* 该处没有，试下一处 */ }
+  }
+  return undefined
+}
+
+/**
+ * 原地清空续接编排（可脱离 cordis 单测，全部宿主面经 deps 注入）。
+ * 闸序 fail-closed：id → 卡在场 → 当前会话状态（读不出即拒/stop 优先）→ 两步确认 →
+ * 先落卡（回退锚点；寄存被闸拒收即整体中止，什么都不清）→ 载荷注入 → 台账留痕（fail-open）。
+ * 承诺不 reject：任何失败都以规范值返回。
+ */
+export function inboxClearContinue(
+  args: { id?: string; confirm?: boolean; lang?: 'zh' | 'en' },
+  deps?: InboxContinueDeps,
+): InboxClearContinueResult {
+  const gateFail = (code: FailCode, error: string, extra?: { confirmText?: string; undoId?: string }): InboxClearContinueResult =>
+    ({ ok: false, action: 'clear-continue', code, kind: 'gate', error, ...(extra ?? {}) })
+  const rawId = String(args?.id ?? '').trim()
+  if (rawId === '') return gateFail('ID_MISSING', 'id 不能为空：原地清空续接必须指明按哪张卡续接')
+  if (rawId.length > MAX_ID_CHARS) {
+    return gateFail('ID_INVALID', `非法卡片 id（长度 ${rawId.length} 超上限 ${MAX_ID_CHARS}）：${rawId.slice(0, 48)}…`)
+  }
+  try {
+    assertSafeId(rawId)
+  } catch {
+    return gateFail('ID_INVALID', `非法卡片 id（路径穿越形态被拒）：${rawId.slice(0, 48)}`)
+  }
+  const lang: 'zh' | 'en' = args?.lang === 'en' ? 'en' : 'zh'
+  const zh = lang !== 'en'
+  const card = locateCardAny(rawId, deps?.dir)
+  if (card === undefined) {
+    return gateFail('CARD_NOT_FOUND', zh
+      ? `收件箱无此卡：${rawId}（pending/ 与 archived/ 均无）`
+      : `No such card: ${rawId} (neither pending/ nor archived/ has it)`)
+  }
+  const fromObj = card.from !== null && typeof card.from === 'object' ? card.from as Record<string, unknown> : {}
+  const cardTitle = sanitizeReplyLine(fromObj['title'])
+  // fail-closed 会话闸：当前会话对象缺席/状态读不出 → 保守拒绝（原地清空绝不盲跑）
+  const session = deps?.session
+  if (session === undefined || session === null) {
+    return gateFail('REPLY_STATUS_UNREADABLE', zh
+      ? '当前会话不在场（exec.agent.session 缺席）：会话状态读不出——fail-closed 拒绝原地清空续接（绝不自动触发，请确认会话在跑后重试）'
+      : 'Current session unavailable (exec.agent.session absent): state unreadable — refusing in-place clear-continue (fail-closed; never auto-triggered)')
+  }
+  const verdict = assessReplyGate(session)
+  if (!verdict.ok && verdict.kind === 'unreadable') {
+    return gateFail('REPLY_STATUS_UNREADABLE', zh
+      ? `${verdict.reason}——会话状态/日志读不出就保守拒绝（fail-closed，原地清空不盲跑）`
+      : `${verdict.reason} — state/log unreadable, refusing (fail-closed)`)
+  }
+  const stoppedOverride = !verdict.ok
+  if (stoppedOverride && args?.confirm !== true) {
+    return gateFail('REPLY_STOPPED', zh
+      ? `当前会话已被停止（${verdict.kind === 'stopped' ? verdict.reason : 'unknown'}）：用户手动停止优先，原地清空续接暂缓——确认要继续请带 confirm: true 显式重试`
+      : `Current session was stopped (${verdict.kind === 'stopped' ? verdict.reason : 'unknown'}): user stop takes precedence — pass confirm: true to proceed explicitly`)
+  }
+  // 两步确认（CONFIRM_REQUIRED 先例）：首调只回确认文案，零副作用
+  if (args?.confirm !== true) {
+    const confirmText = clearContinueConfirmText(rawId, cardTitle, lang)
+    return gateFail('CONFIRM_REQUIRED', confirmText, { confirmText, undoId: rawId })
+  }
+  // 先落卡（可回退的根基）：当前会话先寄存成回退锚点卡；寄存被闸拒收即整体中止
+  const push = deps?.push ?? pushHandoff
+  const safetyTitle = zh ? `原地清空续接前快照（${rawId}）` : `Pre clear-continue snapshot (${rawId})`
+  const pushed = push(session, { title: safetyTitle })
+  if (!pushed.ok) {
+    return gateFail(pushed.code, zh
+      ? `先落卡失败（${pushed.code}）：回退锚点没落成，原地清空续接已中止——什么都没清。请先解决寄存闸问题（${pushed.error.slice(0, 300)}）再重试`
+      : `Snapshot deposit failed (${pushed.code}): no rollback anchor, clear-continue aborted — nothing was cleared. Resolve the gate first (${pushed.error.slice(0, 300)})`)
+  }
+  const at = (deps?.clock ?? (() => new Date()))().toISOString()
+  const payload = buildClearContinuePayload({
+    cardId: card.id,
+    cardTitle,
+    sourceAgent: sanitizeReplyLine(fromObj['agent']),
+    sections: {
+      goal: cardSectionText(card, 'goal'),
+      files: cardSectionText(card, 'files'),
+      done: cardSectionText(card, 'done'),
+      remaining: cardSectionText(card, 'remaining'),
+      stopped: cardSectionText(card, 'stopped'),
+      warnings: cardSectionText(card, 'warnings'),
+    },
+    safetyCardId: pushed.id,
+    at,
+    lang,
+  })
+  // 台账留痕（fail-open）：kind='clear-continue' 行记录目标卡与回退锚点
+  const appended = appendUndoRecord({ kind: 'clear-continue', at, id: rawId, safetyCardId: pushed.id }, deps?.dir)
+  const note = appended.ok ? undefined : zh
+    ? `续接台账留痕失败（fail-open，续接不受影响）：${appended.error}`
+    : `Ledger append failed (fail-open, continue unaffected): ${appended.error}`
+  return {
+    ok: true,
+    action: 'clear-continue',
+    id: card.id,
+    safetyCard: { id: pushed.id, path: pushed.path },
+    payload,
+    payloadChars: payload.length,
+    gate: stoppedOverride
+      ? { kind: 'stopped', override: true, note: verdict.kind === 'stopped' ? verdict.reason : 'unknown' }
+      : { kind: 'live', ...(verdict.ok && verdict.note !== undefined ? { note: verdict.note } : {}) },
+    ...(note !== undefined ? { note } : {}),
+  }
+}
+
+/** continue-new 建会话 + 投递的最小闸序错误构造 */
+function continueNewFail(code: FailCode, kind: ReplyFailureKind, error: string): InboxContinueNewResult {
+  return { ok: false, action: 'continue-new', code, kind, error }
+}
+
+/**
+ * 新会话注入续接编排（0.3-P0a 路径②）：为一张 pending 卡建一个干净的新宿主会话，
+ * 投递取件指令（与面板「一键取件」同一条 /inbox 指令、同一 relay 溯源层）。
+ * 只经宿主 prompt RPC（T8 红线：绝不直接写任何会话存储）；控制器缺席 = channel 态
+ * 失败（面板取件路径有 uiWorkspace.openSession 自动打开兜底，此处如实指路）。
+ * 承诺不 reject：任何失败都以规范值返回（已建会话的孤儿 id 不隐瞒）。
+ */
+export async function inboxContinueNew(
+  args: { id?: string; lang?: 'zh' | 'en' },
+  deps?: InboxContinueDeps,
+): Promise<InboxContinueNewResult> {
+  const rawId = String(args?.id ?? '').trim()
+  const lang: 'zh' | 'en' = args?.lang === 'en' ? 'en' : 'zh'
+  const zh = lang !== 'en'
+  if (rawId === '') return continueNewFail('ID_MISSING', 'gate', zh ? 'id 不能为空：新会话续接必须指明取哪张卡' : 'id required: name the card to continue with')
+  if (rawId.length > MAX_ID_CHARS) {
+    return continueNewFail('ID_INVALID', 'gate', `非法卡片 id（长度 ${rawId.length} 超上限 ${MAX_ID_CHARS}）：${rawId.slice(0, 48)}…`)
+  }
+  try {
+    assertSafeId(rawId)
+  } catch {
+    return continueNewFail('ID_INVALID', 'gate', `非法卡片 id（路径穿越形态被拒）：${rawId.slice(0, 48)}`)
+  }
+  // 新会话取件消费的是 pending 卡：archived 兜底不存在（先 restore 再续接，如实指路）
+  let card: ReturnType<typeof parseCardLenient> | undefined
+  try {
+    card = parseCardLenient(readFileSync(join(pendingDir(deps?.dir), `${rawId}.md`), 'utf-8'), { filename: `${rawId}.md` })
+  } catch { /* pending 无此卡 */ }
+  if (card === undefined) {
+    const inArchived = (() => { try { return statSync(join(archivedDir(deps?.dir), `${rawId}.md`)).isFile() } catch { return false } })()
+    return continueNewFail('CARD_NOT_FOUND', 'gate', inArchived
+      ? `卡 ${rawId} 已被取件归档（archived/）——新会话取件只消费 pending 卡；先用 handoff_inbox({ action: "restore", id }) 搬回 pending 再续接`
+      : `收件箱无此卡：${rawId}（pending/ 与 archived/ 均无）`)
+  }
+  // 通道：控制器缺席 = channel 态失败（诚实指路面板路径，不静默）
+  const controller = deps?.controller
+  if (controller === undefined || typeof controller.create !== 'function' || typeof controller.rename !== 'function' || typeof controller.prompt !== 'function') {
+    return continueNewFail('CONTROLLER_UNAVAILABLE', 'channel', zh
+      ? '宿主缺会话控制器：新会话续接通道不可达——请改用面板「一键取件」（自动建会话并自动切换过去），或用 handoff_inbox load 把卡注入当前会话'
+      : 'Host session controller unavailable — use the panel pickup (creates a session and switches to it automatically) or handoff_inbox load to inject into the current session')
+  }
+  const fromObj = card.from !== null && typeof card.from === 'object' ? card.from as Record<string, unknown> : {}
+  const cardTitle = sanitizeReplyLine(fromObj['title'])
+  const title = sanitizeReplyLine(zh ? `续接：${cardTitle !== '' ? cardTitle : rawId}` : `Continue: ${cardTitle !== '' ? cardTitle : rawId}`).slice(0, 48)
+  const idgen = deps?.idgen ?? randomUUID
+  const at = (deps?.clock ?? (() => new Date()))().toISOString()
+  let sessionId = ''
+  try {
+    const created = await controller.create({})
+    sessionId = (created as { sessionId?: unknown } | undefined)?.sessionId as string | undefined ?? ''
+    if (sessionId === '') {
+      return continueNewFail('CONTROLLER_UNAVAILABLE', 'reject', zh
+        ? '会话创建结果缺少 sessionId（宿主会话控制器形态变化）——未投递任何指令'
+        : 'Session creation returned no sessionId (host controller shape changed) — nothing was delivered')
+    }
+    await controller.rename({ sessionId, title })
+    // 取件指令与面板 takeover mode=inbox 逐字同源（「点按钮」和「模型编排」永远等价）
+    const requestId = idgen()
+    await controller.prompt({
+      requestId,
+      sessionId,
+      mode: 'queue',
+      content: [{ type: 'text', text: `/inbox\n取编号 ${rawId} 这张卡，消费即取。` }],
+    }, new AbortController().signal)
+    // 接力溯源保底层（与面板取件同一持久层；增益层 plugin record 是宿主面，工具路径不碰）；
+    // dir 与 deps 同口径（测试夹具隔离，不落真实 HOME）
+    writeRelayProvenance(sessionId, { cardId: rawId, title, at }, deps?.dir)
+    const appended = appendUndoRecord({ kind: 'continue-new', at, id: rawId, sessionId }, deps?.dir)
+    const note = [
+      zh
+        ? `已建新会话「${title}」并投递取件指令；宿主会话树即现该会话——面板「一键取件」路径成功后会经 uiWorkspace.openSession 自动切换，工具路径请从会话树进入`
+        : `Created session "${title}" and delivered the pickup instruction; the panel pickup path switches automatically via uiWorkspace.openSession — from the tool path, open it from the session tree`,
+      ...(appended.ok ? [] : [zh ? `续接台账留痕失败（fail-open，投递不受影响）：${appended.error}` : `Ledger append failed (fail-open): ${appended.error}`]),
+    ].join('；')
+    return { ok: true, action: 'continue-new', id: card.id, sessionId, title, requestId, note }
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e)
+    return sessionId === ''
+      ? continueNewFail('UNKNOWN', 'reject', `${zh ? '宿主拒绝了新会话续接' : 'Host rejected continue-new'}：${msg}（未落账、未写任何会话存储；可修正后重试）`)
+      : continueNewFail('UNKNOWN', 'reject', `${zh ? '宿主拒绝了新会话续接' : 'Host rejected continue-new'}：${msg}（已建会话 ${sessionId}「${title}」，可在会话树删除）`)
+  }
 }
 
 /** 寄存/取件后的宿主通知（对齐 Claude Code 通知习惯）：
@@ -1918,7 +3395,7 @@ function safeTokenMeter(ctx: Context): unknown {
 export function registerPushTool(ctx: Context): void {
   ctx.tools.register(defineTool({
     name: 'handoff_push',
-    description: '把当前 DSH 会话寄存为一张 handoff: 1 交接卡片到共享收件箱 ~/.handoff/pending/（任何 agent 可取件）。六段文本（goal/files/done/remaining/stopped/warnings）+ 可选 suggested（建议加载段，非协议段）可选传入；留空段从会话事件流确定性兜底，不调 LLM。内置两道守门：密钥扫描（云厂商 key/私钥头/高熵赋值，命中拒绝并回喂理由，allowSecrets 留痕旁路；扫描覆盖补丁全文含未跟踪小文件的手拼新增 diff）与空壳卡守门（六段全是兜底占位时拒绝，confirmSkeleton 旁路）。若源目录是 git 仓库且有未提交改动，同步落补丁 <id>.patch（取件方 git apply 可复原；diff 超 512KB 先 gzip 压缩随卡、压缩后仍超则 480KB 分块 .patch.NNN.gz，取件侧按 gzip magic 自动解压重组；未跟踪清单里单文件 <64KB 的小文件手拼新增 diff 随补丁携带，超大/二进制仍只列清单）。另落机器信封 <id>.envelope.json（含源机标识/未跟踪清单/基线测试提示，协议扩展提案）并对 done 段产出四态覆盖率统计 coverage（只统计不强制）。卡片 extras 带四轴立约标记 axis（本工具恒为 session）与仓库基线 baseline（origin/HEAD/分支，拿不到如实缺省）。返回 { ok, id, path, coverage, patch? } 规范值。',
+    description: '把当前 DSH 会话寄存为一张 handoff: 1 交接卡片到共享收件箱 ~/.handoff/pending/（任何 agent 可取件）。六段文本（goal/files/done/remaining/stopped/warnings）+ 可选 suggested（建议加载段，非协议段）可选传入；留空段从会话事件流确定性兜底，不调 LLM。内置两道守门：密钥扫描（云厂商 key/私钥头/高熵赋值，命中拒绝并回喂理由，allowSecrets 留痕旁路；扫描覆盖补丁全文含未跟踪小文件的手拼新增 diff）与空壳卡守门（六段全是兜底占位时拒绝，confirmSkeleton 旁路）。若源目录是 git 仓库且有未提交改动，同步落补丁 <id>.patch（取件方 git apply 可复原；diff 超 512KB 先 gzip 压缩随卡、压缩后仍超则 480KB 分块 .patch.NNN.gz，取件侧按 gzip magic 自动解压重组；未跟踪清单里单文件 <64KB 的小文件手拼新增 diff 随补丁携带，超大/二进制仍只列清单）。另落机器信封 <id>.envelope.json（含源机标识/未跟踪清单/基线测试提示，协议扩展提案）并对 done 段产出四态覆盖率统计 coverage（只统计不强制）。卡片 extras 带四轴立约标记 axis（本工具恒为 session）与仓库基线 baseline（origin/HEAD/分支，拿不到如实缺省）。dry=true 时同管线预演：零落盘，返回「本来会写什么」逐文件三态预告与首次使用引导（确认无误后去掉 dry 重传即真实寄存）。undo=<卡 id> 时走撤销（0.3-P0b）：回滚该次寄存写入 pending/ 的全部随卡文件并落 v3/undo.jsonl 台账，删除性动作两步强制（首调回将删清单+确认文案，带 undoConfirm:true 才删；已取件归档的卡拒绝回滚）。每次真实寄存自动留痕进撤销台账（kind=push，fail-open 不影响寄存）。失败返回带稳定原因码 code（闭集，无归类归 UNKNOWN）；寄存只写卡并提示可取件——绝不自动切换或创建会话。返回 { ok, id, path, coverage, patch? } 规范值。',
     parameters: {
       goal: { type: 'string', description: '「目标」段：会话在做什么、最后一条用户请求' },
       files: { type: 'string', description: '「涉及文件」段：碰过的文件/命令；计划文档只写路径' },
@@ -1935,6 +3412,9 @@ export function registerPushTool(ctx: Context): void {
       confirmSkeleton: { type: 'boolean', description: '空壳卡守门旁路：六段全是兜底占位被拦截时，确认要寄存空壳卡传 true' },
       allowSecrets: { type: 'boolean', description: '密钥闸旁路：扫描命中疑似密钥被拦截时，确认带密寄存传 true（旁路留痕）' },
       preview: { type: 'boolean', description: '交接预览-确认：true 时只回六段预览 + 机器锚点，不落盘、不入收件箱；用户编辑六段后去掉此标志重传即寄存。取消（不重传）对状态零影响' },
+      dry: { type: 'boolean', description: 'dry 预演（0.27）：与真实寄存同管线同闸（同样的兜底、密钥闸、空壳闸），但零落盘——返回「本来会写什么」逐文件三态预告（将新建/将覆盖/将相同，覆盖时明示会覆盖掉什么）+ 首次使用引导；闸拒收也会如实以同一 code 报出。确认无误后去掉此标志重传即真实寄存' },
+      undo: { type: 'string', description: '撤销（0.3-P0b）：传要回滚的卡 id——回滚该次寄存写入 pending/ 的全部随卡文件（<id>.md/.patch*/.envelope.json/.hippo.jsonl）并落 undo 台账；两步强制：不带 undoConfirm 只回将删清单+确认文案（零删除），已取件归档的卡拒绝回滚' },
+      undoConfirm: { type: 'boolean', description: 'undo 必须显式 true：确认删除该卡在 pending/ 的全部随卡文件（删除性动作两步确认；不可恢复）' },
     },
     output: {
       schema: {
@@ -1949,15 +3429,34 @@ export function registerPushTool(ctx: Context): void {
           coverage: { type: 'json', description: '四态覆盖率统计 { statements, marked, unmarked }（只统计不强制）' },
           skipped: { type: 'boolean', description: '事件流不可用时为 true' },
           note: { type: 'string', description: '降级说明' },
-          error: { type: 'json', description: '失败原因' },
+          error: { type: 'json', description: '失败原因（原始错误，上下文如实保留）' },
+          code: { type: 'string', description: '失败原因码（0.27）：闭集稳定 code，UI 按此取人话文案；无归类失败为 UNKNOWN' },
+          warnings: { type: 'json', description: '降级原因码清单：寄存成功但有实际损失（PATCH_TOO_LARGE=补丁未随卡 / TOKEN_METER_UNAVAILABLE=官方代价投影不可用）时如实带出' },
+          wouldWrite: { type: 'json', description: 'dry=true：本来会写什么的逐文件三态预告（将新建/将覆盖/将相同；覆盖时带 existingSha256=将覆盖掉什么）' },
+          conditional: { type: 'json', description: 'dry=true：条件性写入说明（hippo 侧车不预演、签名密钥缺钥时会生成）' },
+          guide: { type: 'string', description: '首次使用引导（dry 预演恒带；真实寄存在本机收件箱为空时带）' },
+          removed: { type: 'json', description: 'undo：已删除的 pending/ 随卡文件名清单（<id>.* 全家）' },
+          ledger: { type: 'string', description: 'undo：撤销台账路径（v3/undo.jsonl）' },
+          deduped: { type: 'boolean', description: 'undo：true = 该卡此前已回滚过（幂等命中，未重复删除）' },
+          wouldRemove: { type: 'json', description: 'undo 未确认：将删清单（两步确认预告，零删除零副作用）' },
+          undoId: { type: 'string', description: 'undo 未确认：待确认回滚的卡 id' },
         },
       },
       render: renderPush,
     },
     async execute(args: PushArgs, exec: { agent?: Agent; signal?: AbortSignal }) {
+      // push 撤销（0.3-P0b）：undo 在场即走回滚编排（与 preview/dry 互斥，undo 优先——
+      // 删除性动作显式指明，绝不与寄存路径混跑）
+      if (typeof args.undo === 'string' && args.undo.trim() !== '') {
+        return undoPushHandoff({ undo: args.undo, undoConfirm: args.undoConfirm })
+      }
       // 交接预览-确认（0.27 功能1）：preview=true 零落盘只回六段草稿 + 锚点
       if (args.preview === true) {
         return buildHandoffPreview(sessionOf(exec), { cwd: args.cwd })
+      }
+      // dry 预演（0.27 功能7）：同管线零落盘，返回「本来会写什么」——不触发宿主通知面板
+      if (args.dry === true) {
+        return pushHandoffDry(sessionOf(exec), args, { tokenMeter: safeTokenMeter(ctx) })
       }
       // 0.26 probe 接线：宿主 tokenMeter 在手即传——官方代价投影随预警旁证带出（缺席诚实降级）
       const result = pushHandoff(sessionOf(exec), args, { tokenMeter: safeTokenMeter(ctx) })
@@ -1991,15 +3490,15 @@ export type InboxSearchHitRow = {
 
 export type InboxPinResult =
   | { ok: true; action: 'pin' | 'unpin'; id: string }
-  | { ok: false; action: 'pin' | 'unpin'; error: string }
+  | { ok: false; action: 'pin' | 'unpin'; code: FailCode; error: string }
 
 export type InboxRestoreResult =
   | { ok: true; action: 'restore'; id: string; moved: number }
-  | { ok: false; action: 'restore'; error: string }
+  | { ok: false; action: 'restore'; code: FailCode; error: string }
 
 export type InboxSearchValue =
   | { ok: true; action: 'search'; query: string; includeBody: boolean; scanned: number; skippedOversize: string[]; hits: InboxSearchHitRow[]; error?: string }
-  | { ok: false; action: 'search'; error: string }
+  | { ok: false; action: 'search'; code: FailCode; error: string }
 
 /** 0.3 只读 action 的规范返回面（fail-open：台账坏/缺席一律 ok:true + 空，不编造）。
  * 行类型一律 type 别名 + 全 JsonValue 字段（interface 无隐式索引签名，过不了 defineTool 输出契约）。 */
@@ -2014,41 +3513,49 @@ type V3TeamStateRow = {
 }
 type V3AttentionRow = {
   ok: boolean; needed?: boolean; urgent?: V3TeamStateRow | null; urgentSourceIndex?: number;
-  actionableCount?: number; readyCount?: number; skipped?: number; error?: string
+  actionableCount?: number; readyCount?: number; skipped?: number; error?: string;
+  /** 失败原因码（0.27 功能5）：仅 ok:false 时带出 */
+  code?: FailCode
 }
 type V3DeviceItemRow = { id: string; title: string; source: string; updatedAt: number; state: string }
 type V3DeviceViewRow = {
   ok: boolean
   device?: { id: string; kind?: string; label?: string }
   groups?: { needsMe: V3DeviceItemRow[]; mine: V3DeviceItemRow[]; archived: V3DeviceItemRow[]; stale: V3DeviceItemRow[] }
-  total?: number; skipped?: number; otherDevices?: number; error?: string
+  total?: number; skipped?: number; otherDevices?: number; error?: string;
+  /** 失败原因码（0.27 功能5）：仅 ok:false 时带出 */
+  code?: FailCode
 }
 
 export type InboxV3ReceiptsValue =
   | { ok: true; action: 'v3-receipts'; receipts: V3ReceiptRow[]; warnings: V3WarningRow[]; skipped: number; cardCount: number }
-  | { ok: false; action: 'v3-receipts'; error: string }
+  | { ok: false; action: 'v3-receipts'; code: FailCode; error: string }
 
 export type InboxV3TeamValue =
   | { ok: true; action: 'v3-team'; states: V3TeamStateRow[]; attention: V3AttentionRow; skipped: number }
-  | { ok: false; action: 'v3-team'; error: string }
+  | { ok: false; action: 'v3-team'; code: FailCode; error: string }
 
 export type InboxV3DevicesValue =
   | { ok: true; action: 'v3-devices'; view: V3DeviceViewRow; states: number; claims: number; skipped: number }
-  | { ok: false; action: 'v3-devices'; error: string }
+  | { ok: false; action: 'v3-devices'; code: FailCode; error: string }
 
 /** 注册 handoff_inbox 工具 */
 export function registerInboxTool(ctx: Context): void {
   ctx.tools.register(defineTool({
     name: 'handoff_inbox',
-    description: '交接卡片收件箱：action=list 列 ~/.handoff/pending/ 待取件（id/来源/项目/时间）；action=load + id 取件（消费即弃，卡片移到 archived/，随卡消费机器信封，附 git 核验 MISMATCH/UNAVAILABLE 警告与四态覆盖率；卡带仓库基线 baseline 时输出 clone → checkout → apply → 跑测试四步恢复指引；memory 轴卡输出「记忆已随卡注入」吸收提示）；action=show + id 只读看卡（不消费、不搬盘，附机器锚点 anchor；默认不回读原文）；action=history 按 project 或 cwd 回查 archived/ 已归档卡（卡链检索：id/标题/寄存时刻/停点摘要/接替 supersedes，时间正序尾 50 条）；action=pin / unpin + id 置顶/取消置顶（本机视图 sidecar，收件箱列表置顶展示；卡被取件或弃置后置顶自动失效，不报错）；action=restore + id 弃置恢复（archived/ 整卡按 dismiss 同一清单反向搬回 pending/ 重新可取件；pending 已有同名文件时拒绝覆盖）；action=search + q 检索待取件（编号/标题/来源/项目子串匹配；includeBody:true 时逐卡读 .md 全文匹配并给命中行摘要，量级为几十毫秒级线性扫）。show 带 withContext N（正整数，默认 0 关）时按卡内指针从源会话按 seq 回读尾部 N 条原文（单次上限 50、越界/不可读诚实报错）——原文永不进卡，只在此显式授权时临时读取。0.3 只读三动作：v3-receipts 读 v3/receipts.jsonl 审计回执 + 卡死告警；v3-team 读 v3/team.jsonl 团队 worker 状态 + 需人判定；v3-devices 读 v3/devices.jsonl 设备状态 + 四分组签收面（均只读、台账缺席返回空态不编造）。返回 { ok, ... } 规范值。',
+    description: '交接卡片收件箱：action=list 列 ~/.handoff/pending/ 待取件（id/来源/项目/时间）；action=load + id 取件（消费即弃，卡片移到 archived/，随卡消费机器信封，附 git 核验 MISMATCH/UNAVAILABLE 警告与四态覆盖率；卡带仓库基线 baseline 时输出 clone → checkout → apply → 跑测试四步恢复指引；memory 轴卡输出「记忆已随卡注入」吸收提示）；action=show + id 只读看卡（不消费、不搬盘，附机器锚点 anchor；默认不回读原文）；action=history 按 project 或 cwd 回查 archived/ 已归档卡（卡链检索：id/标题/寄存时刻/停点摘要/接替 supersedes，时间正序尾 50 条）；action=pin / unpin + id 置顶/取消置顶（本机视图 sidecar，收件箱列表置顶展示；卡被取件或弃置后置顶自动失效，不报错）；action=restore + id 弃置恢复（archived/ 整卡按 dismiss 同一清单反向搬回 pending/ 重新可取件；pending 已有同名文件时拒绝覆盖）；action=search + q 检索待取件（编号/标题/来源/项目子串匹配；includeBody:true 时逐卡读 .md 全文匹配并给命中行摘要，量级为几十毫秒级线性扫）；action=reply + id + text 回灌（0.3 旗舰2：把人工回应经宿主会话控制器 prompt RPC 投回卡源会话；幂等去重——同卡同文命中已投递回执即跳过；fail-closed 投递闸：目标会话被用户手动停止时拒投并如实提示，带 confirm: true 显式确认才可打断；状态/日志读不出一律不投；控制器不可达回 channel 态失败码；投递只经宿主 RPC，绝不直接写任何会话存储；成功后统一状态走 extras）。0.3-P0a 两条续接路径：action=clear-continue + id 原地清空续接（当前会话按卡重置工作集继续——confirm 两步强制：首调只回确认文案并明示不可逆风险，带 confirm: true 才执行；先落卡：执行前把当前会话快照寄存为回退锚点卡，取件它即可找回清空前上下文；fail-closed：当前会话状态读不出即保守拒绝，用户手动 stop 优先于任何自动动作、显式 confirm 才可打断；插件绝不擦除宿主会话事件流；台账 v3/undo.jsonl 留痕）；action=continue-new + id 新会话注入（为 pending 卡建干净新宿主会话并投递取件指令——与面板「一键取件」同一指令同一溯源层；面板路径成功后经 uiWorkspace.openSession 自动打开新会话，工具路径返回 sessionId 供跳转；控制器缺席回 channel 态失败码）。show 带 withContext N（正整数，默认 0 关）时按卡内指针从源会话按 seq 回读尾部 N 条原文（单次上限 50、越界/不可读诚实报错）——原文永不进卡，只在此显式授权时临时读取。0.3 只读三动作：v3-receipts 读 v3/receipts.jsonl 审计回执 + 卡死告警；v3-team 读 v3/team.jsonl 团队 worker 状态 + 需人判定；v3-devices 读 v3/devices.jsonl 设备状态 + 四分组签收面（均只读、台账缺席返回空态不编造）。返回 { ok, ... } 规范值。',
     parameters: {
-      action: { type: 'string', required: true, enum: ['list', 'load', 'show', 'history', 'pin', 'unpin', 'restore', 'search', 'v3-receipts', 'v3-team', 'v3-devices'], description: 'list 列待取件；load 取件（消费即弃）；show 只读看卡（默认不回读原文）；history 卡链检索（查 archived/）；pin/unpin 置顶开关；restore 弃置恢复（archived→pending）；search 检索待取件；v3-receipts/v3-team/v3-devices 只读 0.3 台账视图' },
-      id: { type: 'string', description: 'load/show/restore 必填：卡片 id；pin/unpin：卡片 id' },
+      action: { type: 'string', required: true, enum: ['list', 'load', 'show', 'history', 'pin', 'unpin', 'restore', 'search', 'reply', 'clear-continue', 'continue-new', 'v3-receipts', 'v3-team', 'v3-devices'], description: 'list 列待取件；load 取件（消费即弃）；show 只读看卡（默认不回读原文）；history 卡链检索（查 archived/）；pin/unpin 置顶开关；restore 弃置恢复（archived→pending）；search 检索待取件；reply 回灌（人工回应投回源会话，fail-closed）；clear-continue 原地清空续接（0.3-P0a：当前会话先落快照卡再按卡重置工作集，confirm 两步强制+fail-closed）；continue-new 新会话续接（0.3-P0a：为 pending 卡建干净新会话并投递取件指令）；v3-receipts/v3-team/v3-devices 只读 0.3 台账视图' },
+      id: { type: 'string', description: 'load/show/restore/reply/clear-continue/continue-new 必填：卡片 id；pin/unpin：卡片 id' },
       project: { type: 'string', description: 'history：按项目名过滤 archived/ 卡（与 cwd 同时给则为 AND）' },
       cwd: { type: 'string', description: 'history：按工作目录过滤 archived/ 卡（与 project 同时给则为 AND）' },
       q: { type: 'string', description: 'search 必填：查询词（空串回空命中，不做全量枚举）' },
+      text: { type: 'string', description: 'reply 必填：人工回应正文（上限 8000 chars；同卡同文幂等去重，绝不自动触发）' },
+      confirm: { type: 'boolean', description: 'reply 专用：目标会话已被用户手动停止时的显式打断确认（缺省 false = 拒投并如实提示；状态读不出时带了也不投）' },
+      session: { type: 'string', description: 'reply 可选：显式指定目标会话 id（缺省用卡 from.session 指针；卡无指针时必填）' },
       includeBody: { type: 'boolean', description: 'search：true 时逐卡读 .md 全文匹配并给命中行摘要（缺省只匹配编号/标题/来源/项目元字段）' },
       withContext: { type: 'number', description: 'show 专用：显式授权回读源会话尾部 N 条原文（正整数，默认 0 关；单次上限 50）——卡里只存指针，原文永不进卡' },
+      lang: { type: 'string', enum: ['zh', 'en'], description: 'reply/clear-continue/continue-new 可选：载荷与文案语言（缺省 zh）' },
       device: { type: 'string', description: 'v3-devices 专用：本设备 id（缺省用本机 hostname）——只决定四分组归属，不驱动任何设备' },
     },
     output: {
@@ -2086,12 +3593,27 @@ export function registerInboxTool(ctx: Context): void {
           cardCount: { type: 'number', description: 'v3-receipts：参与卡死检测的 pending 卡数' },
           claims: { type: 'number', description: 'v3-devices：v3/devices.jsonl 的接管回执条数' },
           skipped: { type: 'number', description: 'v3-*：台账坏行跳过数（坏行不遮蔽整屏）' },
+          replyId: { type: 'string', description: 'reply：回复指纹（幂等键 = 审计回执 id）' },
+          targetSession: { type: 'string', description: 'reply：实际投递目标会话 id' },
+          deduped: { type: 'boolean', description: 'reply：true = 同文已投递过（幂等去重命中，未重复投递/落账）' },
+          status: { type: 'string', description: 'reply：统一状态（六态闭集 delivered/acknowledged/taken/replied/archived/stale）' },
+          extras: { type: 'json', description: 'reply：统一状态字段（extras 形态：{ status, replyId, replyAt }——先走 extras，不改卡面协议）' },
+          gate: { type: 'json', description: 'reply：投递闸结论 { kind: live|stopped, note?, override? }（stopped+override=true = 用户 stop 闸被显式 confirm 覆盖的留痕）' },
+          payloadChars: { type: 'number', description: 'reply：投递载荷字符数' },
+          requestId: { type: 'string', description: 'reply：prompt RPC 的 requestId' },
+          note: { type: 'string', description: 'reply：附注（去重台账读不出/落账失败等如实带出）' },
+          kind: { type: 'string', description: 'reply 失败三态：gate（本地闸拒绝，零投递）/ channel（控制器不可达）/ reject（宿主 RPC 拒绝）' },
           error: { type: 'json', description: '失败原因' },
+          safetyCard: { type: 'json', description: 'clear-continue：回退锚点卡 { id, path }（先落卡产物——清空前的会话快照，取件它即可找回）' },
+          payload: { type: 'string', description: 'clear-continue：续接载荷（注入本轮上下文的完整文本，含目标卡六段与续接指令）' },
+          sessionId: { type: 'string', description: 'continue-new：新建的宿主会话 id（面板路径自动切换过去；工具路径从会话树进入）' },
+          confirmText: { type: 'string', description: 'clear-continue：两步确认文案（CONFIRM_REQUIRED 时带，明示不可逆风险）' },
+          undoId: { type: 'string', description: 'clear-continue / undo：待确认的目标 id' },
         },
       },
       render: renderInbox,
     },
-    async execute(args: { action?: string; id?: string; project?: string; cwd?: string; q?: string; includeBody?: boolean; withContext?: number; device?: string }, exec: { agent?: Agent; signal?: AbortSignal }) {
+    async execute(args: { action?: string; id?: string; project?: string; cwd?: string; q?: string; text?: string; confirm?: boolean; session?: string; lang?: 'zh' | 'en'; includeBody?: boolean; withContext?: number; device?: string }, exec: { agent?: Agent; signal?: AbortSignal }) {
       if (args.action === 'list') return inboxList()
       if (args.action === 'show') {
         // 显式授权才回读（withContext 默认 0 = 关）；lookupSession 从 ctx.root 防御式取，
@@ -2111,21 +3633,21 @@ export function registerInboxTool(ctx: Context): void {
         const r = setPin(args.id ?? '')
         const out: InboxPinResult = r.ok
           ? { ok: true, action: 'pin', id: (args.id ?? '').trim().replace(/[\\/]/g, '') }
-          : { ok: false, action: 'pin', error: r.error ?? '置顶失败' }
+          : { ok: false, action: 'pin', code: classifyTriageFailure(r.error), error: r.error ?? '置顶失败' }
         return out
       }
       if (args.action === 'unpin') {
         const r = unsetPin(args.id ?? '')
         const out: InboxPinResult = r.ok
           ? { ok: true, action: 'unpin', id: (args.id ?? '').trim().replace(/[\\/]/g, '') }
-          : { ok: false, action: 'unpin', error: r.error ?? '取消置顶失败' }
+          : { ok: false, action: 'unpin', code: classifyTriageFailure(r.error), error: r.error ?? '取消置顶失败' }
         return out
       }
       if (args.action === 'restore') {
         const r = restoreFromArchived(args.id ?? '')
         const out: InboxRestoreResult = r.ok
           ? { ok: true, action: 'restore', id: (args.id ?? '').trim().replace(/[\\/]/g, ''), moved: r.moved ?? 0 }
-          : { ok: false, action: 'restore', error: r.error ?? '恢复失败' }
+          : { ok: false, action: 'restore', code: classifyTriageFailure(r.error), error: r.error ?? '恢复失败' }
         return out
       }
       if (args.action === 'search') {
@@ -2143,6 +3665,33 @@ export function registerInboxTool(ctx: Context): void {
             }
         return out
       }
+      if (args.action === 'reply') {
+        // 回灌（0.3 旗舰2 F2a）：宿主面防御式取（root.sessions 注册表 + 会话控制器），
+        // 老宿主缺席由 reply 平面回规范失败码（fail-closed / channel），绝不拦其他动作。
+        // 投递只经宿主 prompt RPC（T8 红线：绝不直接写任何会话存储）。
+        const root = (ctx as unknown as { root?: { sessions?: { get?: (id: string) => unknown } } }).root
+        return inboxReply(
+          { id: args.id, text: args.text, confirm: args.confirm === true, session: args.session, lang: args.lang },
+          { sessions: root?.sessions, controller: sessionControllerOf(ctx), reader: 'handoff_inbox' },
+        )
+      }
+      if (args.action === 'clear-continue') {
+        // 原地清空续接（0.3-P0a 路径①）：当前会话（exec.agent.session）经 fail-closed 闸
+        // → 两步确认 → 先落快照卡 → 按卡重置工作集。绝不自动触发；确认只由显式
+        // confirm: true 携带；插件绝不擦除宿主事件流（T8）。
+        return inboxClearContinue(
+          { id: args.id, confirm: args.confirm === true, lang: args.lang },
+          { session: sessionOf(exec) },
+        )
+      }
+      if (args.action === 'continue-new') {
+        // 新会话注入续接（0.3-P0a 路径②）：为 pending 卡建干净新会话并投递取件指令
+        // （与面板「一键取件」同一指令/同一 relay 溯源层）。只经宿主 prompt RPC（T8）。
+        return inboxContinueNew(
+          { id: args.id, lang: args.lang },
+          { controller: sessionControllerOf(ctx) },
+        )
+      }
       if (args.action === 'load') {
         const result = inboxLoad(args.id ?? '')
         // 取件成功后的宿主通知（同 push：阻塞式问答面板，失败静默降级）
@@ -2158,7 +3707,7 @@ export function registerInboxTool(ctx: Context): void {
       if (args.action === 'v3-receipts') {
         const loaded = loadReceipts()
         if (!loaded.ok) {
-          const out: InboxV3ReceiptsValue = { ok: false, action: 'v3-receipts', error: loaded.error }
+          const out: InboxV3ReceiptsValue = { ok: false, action: 'v3-receipts', code: classifyFailure(loaded.error), error: loaded.error }
           return out
         }
         const listed = inboxList()
@@ -2173,13 +3722,13 @@ export function registerInboxTool(ctx: Context): void {
               skipped: loaded.skipped,
               cardCount: cards.length,
             }
-          : { ok: false, action: 'v3-receipts', error: stalled.error }
+          : { ok: false, action: 'v3-receipts', code: classifyFailure(stalled.error), error: stalled.error }
         return out
       }
       if (args.action === 'v3-team') {
         const loaded = loadTeamStates()
         if (!loaded.ok) {
-          const out: InboxV3TeamValue = { ok: false, action: 'v3-team', error: loaded.error }
+          const out: InboxV3TeamValue = { ok: false, action: 'v3-team', code: classifyFailure(loaded.error), error: loaded.error }
           return out
         }
         const attention = needsHumanAttention(loaded.states)
@@ -2193,7 +3742,7 @@ export function registerInboxTool(ctx: Context): void {
               readyCount: attention.readyCount,
               skipped: attention.skipped,
             }
-          : { ok: false, error: attention.error }
+          : { ok: false, code: classifyFailure(attention.error), error: attention.error }
         const out: InboxV3TeamValue = attention.ok
           ? {
               ok: true,
@@ -2202,7 +3751,7 @@ export function registerInboxTool(ctx: Context): void {
               attention: attentionRow,
               skipped: loaded.skipped,
             }
-          : { ok: false, action: 'v3-team', error: attention.error }
+          : { ok: false, action: 'v3-team', code: classifyFailure(attention.error), error: attention.error }
         return out
       }
       if (args.action === 'v3-devices') {
@@ -2247,7 +3796,7 @@ export function registerInboxTool(ctx: Context): void {
               skipped: view.skipped,
               otherDevices: view.otherDevices,
             }
-          : { ok: false, error: view.error }
+          : { ok: false, code: classifyFailure(view.error), error: view.error }
         const out: InboxV3DevicesValue = view.ok
           ? {
               ok: true,
@@ -2257,10 +3806,10 @@ export function registerInboxTool(ctx: Context): void {
               claims: stored.ok ? stored.claims.length : 0,
               skipped: stored.ok ? stored.skipped : 0,
             }
-          : { ok: false, action: 'v3-devices', error: view.error }
+          : { ok: false, action: 'v3-devices', code: classifyFailure(view.error), error: view.error }
         return out
       }
-      return { ok: false, error: `未知 action：${String(args.action)}（支持 list / load / show / history / pin / unpin / restore / search / v3-receipts / v3-team / v3-devices）` }
+      return failValue('ACTION_UNKNOWN', `未知 action：${String(args.action)}（支持 list / load / show / history / pin / unpin / restore / search / reply / clear-continue / continue-new / v3-receipts / v3-team / v3-devices）`)
     },
   }))
 }
@@ -2303,12 +3852,13 @@ export function registerSyncTool(ctx: Context): void {
         if (action === 'pull') return withSyncStatus(await syncPull())
         if (action === 'status') {
           const st = syncStatusOf()
-          if (st === undefined) return { ok: false, action, error: '换机同步未启用：先执行 action=setup 并给 url' }
+          if (st === undefined) return { ok: false, action, code: 'SYNC_NOT_CONFIGURED', error: '换机同步未启用：先执行 action=setup 并给 url' }
           return { ok: true, action, status: st, detail: syncStatusLine(st) }
         }
-        return { ok: false, action, error: `未知 action：${action}（支持 setup / now / push / pull / status）` }
+        return { ok: false, action, code: 'ACTION_UNKNOWN', error: `未知 action：${action}（支持 setup / now / push / pull / status）` }
       } catch (e) {
-        return { ok: false, action, error: e instanceof Error ? e.message : String(e) }
+        const msg = e instanceof Error ? e.message : String(e)
+        return { ok: false, action, code: classifyFailure(msg), error: msg }
       }
     },
   }))
@@ -2322,6 +3872,8 @@ type SyncToolValue = {
   ahead?: number
   behind?: number
   status?: SyncStatus
+  /** 失败原因码（0.27 功能5）：仅失败时带出（含 setup/now/push/pull 的边界归类） */
+  code?: FailCode
   error?: string
 }
 
@@ -2334,15 +3886,18 @@ function withSyncStatus(r: SyncOutcome): SyncToolValue {
     detail: r.detail ?? (st !== undefined ? syncStatusLine(st) : undefined),
     ahead: r.ahead,
     behind: r.behind,
+    // 失败原因码（0.27 功能5）：sync 模块的失败值在本文件边界归类成稳定 code
+    ...(r.ok ? {} : { code: classifyFailure(r.error) }),
     error: r.error,
     ...(st !== undefined ? { status: st } : {}),
   }
 }
 
 function renderSync(_args: unknown, value: unknown): Array<{ type: 'text'; text: string }> {
-  const v = value as { ok?: boolean; action?: string; detail?: string; error?: string }
-  const head = v.ok === true ? `[handoff_sync ${String(v.action)}] ok` : `[handoff_sync ${String(v.action)}] 失败`
+  const v = value as { ok?: boolean; action?: string; detail?: string; error?: string; code?: unknown }
+  const head = v.ok === true ? `[handoff_sync ${String(v.action)}] ok` : `[handoff_sync ${String(v.action)}] 失败（${normalizeFailCode(v.code)}）`
   const lines = [head]
+  if (v.ok !== true) lines.push(failCodeText(normalizeFailCode(v.code), 'zh'))
   if (typeof v.detail === 'string' && v.detail !== '') lines.push(v.detail)
   if (typeof v.error === 'string' && v.error !== '') lines.push(v.error)
   return [{ type: 'text', text: lines.join('\n') }]
@@ -2370,7 +3925,7 @@ export interface ConfigCardPayload {
 
 export type ConfigCardResult =
   | { ok: true; id: string; path: string; file: string; bytes: number; files: number; note?: string }
-  | { ok: false; error: string }
+  | { ok: false; code: FailCode; error: string }
 
 /**
  * 配置轴出卡核心（handoff_env action=card / 换机面板共用）：把最近一次备份的
@@ -2387,13 +3942,13 @@ export function pushConfigCard(
   try {
     const passphrase = typeof args.passphrase === 'string' ? args.passphrase : ''
     if (passphrase.length < 8) {
-      return { ok: false, error: '口令至少 8 位（读加密清单必需；口令永不进卡，也永不落盘）' }
+      return failValue('PASSPHRASE_INVALID', '口令至少 8 位（读加密清单必需；口令永不进卡，也永不落盘）')
     }
     // 选备份：显式 file 优先（取末段文件名防目录走私），否则最近一次
     const explicit = typeof args.file === 'string' ? args.file.trim().split('\\').join('/').split('/').pop() ?? '' : ''
     const name = explicit !== '' ? explicit : (listBackups(opts?.dir)[0]?.file ?? '')
     if (name === '') {
-      return { ok: false, error: '没有可出卡的环境备份：先 handoff_env action=backup 生成 .dshenv 加密包' }
+      return failValue('BACKUP_NOT_FOUND', '没有可出卡的环境备份：先 handoff_env action=backup 生成 .dshenv 加密包')
     }
     const m = readBackupManifest(name, passphrase, opts?.dir)
     const kb = (n: number): string => (n >= 1024 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${n} B`)
@@ -2433,7 +3988,7 @@ export function pushConfigCard(
     const secretHits = scanSecrets({ ...sections, title: args.title })
     if (secretHits.length > 0) {
       const detail = secretHits.map((h) => `${h.rule}@${h.section}（${h.masked}）`).join('；')
-      return { ok: false, error: `密钥闸：发现 ${secretHits.length} 处疑似密钥——${detail}。清单不应含密钥值，请核对备份内容后重试。` }
+      return failValue('SECRET_GATE', `密钥闸：发现 ${secretHits.length} 处疑似密钥——${detail}。清单不应含密钥值，请核对备份内容后重试。`)
     }
     const titleSrc = typeof args.title === 'string' && args.title.trim() !== '' ? args.title.trim() : `环境配置备份 · ${m.file}`
     const card: Card = {
@@ -2485,7 +4040,7 @@ export function pushConfigCard(
       ...(note !== '' ? { note } : {}),
     }
   } catch (e) {
-    return { ok: false, error: readableError(e) }
+    return failValue(classifyEnvFailure(e), readableError(e))
   }
 }
 
@@ -2547,7 +4102,7 @@ export function registerEnvBackupTool(ctx: Context): void {
           return { ok: true, action, file: r.file, creates: r.creates, overwrites: r.overwrites, same: r.same, diff: r.diff, detail: `预演：将新建 ${r.creates} / 覆盖 ${r.overwrites} / 相同 ${r.same}（备份来自 ${r.host}，${r.createdAt.slice(0, 16)}）——确认无误后带 confirm:true 执行 apply` }
         }
         if (action === 'apply') {
-          if (args.confirm !== true) return { ok: false, action, error: '还原是覆盖性动作：先 dry 预演，确认 diff 后带 confirm:true 再执行' }
+          if (args.confirm !== true) return { ok: false, action, code: 'CONFIRM_REQUIRED', error: '还原是覆盖性动作：先 dry 预演，确认 diff 后带 confirm:true 再执行' }
           const r = applyRestore(args.file ?? '', args.passphrase ?? '')
           return { ok: true, action, file: r.file, applied: r.applied, checkpointDir: r.checkpointDir, detail: r.detail }
         }
@@ -2558,13 +4113,13 @@ export function registerEnvBackupTool(ctx: Context): void {
         if (action === 'list') return { ok: true, action, backups: listBackups(), detail: `共 ${listBackups().length} 个备份（保留最新 3 个）` }
         if (action === 'card') {
           const r = pushConfigCard({ file: args.file, passphrase: args.passphrase })
-          if (!r.ok) return { ok: false, action, error: r.error }
+          if (!r.ok) return { ok: false, action, code: r.code, error: r.error }
           return { ok: true, action, id: r.id, path: r.path, file: r.file, detail: `配置轴载荷卡已寄存：${r.id}（清单 ${r.files} 个文件 + 密文包指针 ${r.file}，${Math.max(1, Math.round(r.bytes / 1024))} KB——密文 blob 仍在 env-backup/，口令未进卡）${r.note !== undefined ? `；${r.note}` : ''}` }
         }
         if (action === 'inject') {
           // 配置写回（T8 显式授权动作）：confirm 两步在 applyInject 内强制——缺省拒绝并逐条回显计划
           const r = applyInject({ file: args.file, passphrase: args.passphrase, target: args.target, confirm: args.confirm })
-          if (!r.ok) return { ok: false, action, error: r.error }
+          if (!r.ok) return { ok: false, action, code: classifyEnvFailure(r.error), error: r.error }
           return {
             ok: true,
             action,
@@ -2578,9 +4133,10 @@ export function registerEnvBackupTool(ctx: Context): void {
             detail: r.detail,
           }
         }
-        return { ok: false, action, error: `未知 action：${action}（支持 backup / dry / apply / rollback / list / card / inject）` }
+        return { ok: false, action, code: 'ACTION_UNKNOWN', error: `未知 action：${action}（支持 backup / dry / apply / rollback / list / card / inject）` }
       } catch (e) {
-        return { ok: false, action, error: e instanceof Error ? e.message : String(e) }
+        const msg = e instanceof Error ? e.message : String(e)
+        return { ok: false, action, code: classifyEnvFailure(msg), error: msg }
       }
     },
   }))
@@ -2605,13 +4161,16 @@ type EnvToolValue = {
   mcpSkipped?: number
   skillsCreated?: string[]
   skillsSkipped?: number
+  /** 失败原因码（0.27 功能5）：仅失败时带出（envbackup/configinject 边界归类） */
+  code?: FailCode
   error?: string
 }
 
 function renderEnv(_args: unknown, value: unknown): Array<{ type: 'text'; text: string }> {
-  const v = value as { ok?: boolean; action?: string; detail?: string; error?: string }
-  const head = v.ok === true ? `[handoff_env ${String(v.action)}] ok` : `[handoff_env ${String(v.action)}] 失败`
+  const v = value as { ok?: boolean; action?: string; detail?: string; error?: string; code?: unknown }
+  const head = v.ok === true ? `[handoff_env ${String(v.action)}] ok` : `[handoff_env ${String(v.action)}] 失败（${normalizeFailCode(v.code)}）`
   const lines = [head]
+  if (v.ok !== true) lines.push(failCodeText(normalizeFailCode(v.code), 'zh'))
   if (typeof v.detail === 'string' && v.detail !== '') lines.push(v.detail)
   if (typeof v.error === 'string' && v.error !== '') lines.push(v.error)
   return [{ type: 'text', text: lines.join('\n') }]

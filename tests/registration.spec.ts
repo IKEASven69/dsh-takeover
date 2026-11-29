@@ -41,8 +41,10 @@ test('registerInboxTool：注册 handoff_inbox 且 action 枚举齐全', async (
   const def = registered[0]?.def as { parameters: { properties: Record<string, { enum?: string[] }> } }
   // 卡链检索（history，2026-11）、triage 四动作（pin/unpin/restore/search，0.26 扩展波）
   // 与回读原文（show，0.27 支柱①功能3）：枚举追加，断言形式不变；
-  // 0.3 三个只读台账动作（v3-receipts/v3-team/v3-devices）追加在尾，不新增工具名
-  assert.deepEqual(def.parameters.properties.action?.enum, ['list', 'load', 'show', 'history', 'pin', 'unpin', 'restore', 'search', 'v3-receipts', 'v3-team', 'v3-devices'])
+  // 0.3 三个只读台账动作（v3-receipts/v3-team/v3-devices）追加在尾，不新增工具名；
+  // 0.3 旗舰2 F2a 回灌动作（reply）追加在 v3 只读三动作之前，仍不新增工具名；
+  // 0.3-P0a 两条续接路径（clear-continue/continue-new）追加在 reply 之后，仍不新增工具名
+  assert.deepEqual(def.parameters.properties.action?.enum, ['list', 'load', 'show', 'history', 'pin', 'unpin', 'restore', 'search', 'reply', 'clear-continue', 'continue-new', 'v3-receipts', 'v3-team', 'v3-devices'])
 })
 
 test('registerEnvBackupTool：注册 handoff_env 且 action 枚举含 card 与 inject（配置轴转正 + 写回闭环）', async () => {
