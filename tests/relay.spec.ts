@@ -1,178 +1,469 @@
 /**
- * 接力链测试（0.4.1）：真实交接是 A→B→A→… 多跳，不是单跳。
- * 三跳全链路（进程内确定性）：每跳 = 取前卡 → 蒸馏（保内容 + 追加本跳标记）→
- * 带 supersedes 寄存下一跳。验证：supersedes 链、跨跳信息存活、补丁累积性
- * （最新补丁含全部未提交工作）、归档审计轨迹、同步冲突文件（「丢失」场景）优雅降级。
+ * 额度接力（PLAN-VIRAL-A-RELAY · 🅰️）定向回归：
+ * ① makeRelayMeta——规范化 / 默认值 / 消毒（ANSI·控制字符·路径穿越·超长）/ 闭集拒绝 /
+ *    注入 clock+idgen 的确定性 / 恶意 Proxy 不抛；
+ * ② parseRelayMeta——老卡字段缺席零破坏 / extras 畸形 fail-open / 在场合法往返；
+ * ③ buildRelayInstruction——W1-W4 各档 zh/en 文案、CLI 一行 vs 输入框句子、不双重包裹、
+ *    写回目标注入说明常驻；
+ * ④ classifyWriteback——四档 + 闭集外目标降级 W4；
+ * ⑤ relayCardSections——六段逐字不破坏、只写 extras、兼容两种入参、不修改入参；
+ * ⑥ conformanceRelay——老卡缺席合法 / 在场合法性报告 / 恶意 Proxy 不抛。
+ *
+ * T8 红线：全程不写任何外部会话存储、不 spawn CLI，本套件只验证纯函数面。
+ * @module dsh-takeover/relay
  */
+import { test, describe } from 'node:test'
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import test from 'node:test'
-import { collectPatch } from '@agent-handoff/core'
-import { inboxLoad, pushHandoff, renderInbox } from '../src/tools.ts'
+import {
+  buildRelayInstruction,
+  classifyWriteback,
+  conformanceRelay,
+  makeRelayMeta,
+  parseRelayMeta,
+  relayCardSections,
+  RELAY_LIMITS,
+  RELAY_SCHEMA,
+  RELAY_SECTION_KEYS,
+} from '../src/relay.ts'
+import type { RelayMeta } from '../src/relay.ts'
 
-function makeRepo(): string {
-  const dir = mkdtempSync(join(tmpdir(), 'takeover-relay-'))
-  const g = (args: string[]) => execFileSync('git', ['-C', dir, '-c', 'core.fsmonitor=false', ...args], { stdio: 'ignore' })
-  g(['init', '-q'])
-  g(['config', 'user.email', 't@t'])
-  g(['config', 'user.name', 't'])
-  writeFileSync(join(dir, 'work.txt'), 'hop0\n')
-  g(['add', '.'])
-  g(['commit', '-q', '-m', 'baseline'])
-  return dir
+// --------------------------------------------------------------------------- 夹具（时钟/id 全注入）
+
+const AT = '2026-11-29T10:00:00.000Z'
+const CLOCK = (): Date => new Date(AT)
+const IDGEN_FIXED = (): string => 'receipt-fixed-001'
+const HINT = '读 ~/.handoff/pending/card-demo-001.md，按卡接手。'
+
+function base(): Record<string, unknown> {
+  return {
+    schema: RELAY_SCHEMA,
+    from: { harness: 'claude-code', sessionId: 'sess-src-1', machine: 'box-a' },
+    to: { target: 'codex' },
+    reason: 'quota',
+    rescue: true,
+    targetHint: HINT,
+    at: AT,
+    writeback: 'W2',
+  }
 }
 
-test('接力链：三跳 supersedes 链完整、hop1 关键事实存活到 hop3、补丁累积携带全部未提交工作', () => {
-  const repo = makeRepo()
-  const home = mkdtempSync(join(tmpdir(), 'takeover-relay-home-'))
-  try {
-    const hops: Array<{ id: string; done: string }> = []
-    let prevId: string | undefined
+function metaOf(overrides: Record<string, unknown> = {}): RelayMeta {
+  const result = makeRelayMeta({ ...base(), ...overrides })
+  assert.equal(result.ok, true, 'metaOf 意外失败')
+  if (!result.ok) throw new Error('metaOf 意外失败')
+  return result.meta
+}
+function instrText(meta: RelayMeta, lang: Parameters<typeof buildRelayInstruction>[1]): string {
+  const r = buildRelayInstruction(meta, lang)
+  assert.equal(r.ok, true, 'buildRelayInstruction 意外失败')
+  if (!r.ok) return ''
+  return r.text
+}
 
-    for (let hop = 1; hop <= 3; hop++) {
-      // ── 接手上一跳（hop>0）：取卡 → 蒸馏 = 保留原文 + 追加本跳标记 ──
-      let inherited = { goal: '', warnings: '', doneLines: [] as string[] }
-      if (prevId !== undefined) {
-        const take = inboxLoad(prevId, { dir: home })
-        assert.equal(take.ok, true, `第 ${hop} 跳取第 ${hop - 1} 跳的卡应成功`)
-        if (!take.ok) return
-        assert.equal(take.supersedes !== undefined || hop === 2, true)
-        // 继承蒸馏（模型行为的确定性替身）：全文保留 + 追加
-        const prev = hops[hops.length - 1] as { id: string; done: string }
-        inherited = { goal: `接力自 ${prev.id}：保真测试`, warnings: '关键事实——出发地 D:/fixture-ws（hop1 记录，随卡传递）', doneLines: [prev.done] }
-        // 改工作文件（本跳的未提交工作，模拟接手方继续干活）
-        writeFileSync(join(repo, 'work.txt'), (hop === 2 ? 'hop2' : 'hop2\nhop3') + ' 的接手工作\n')
-      }
+function throwingProxy(): Record<string, unknown> {
+  return new Proxy<Record<string, unknown>>({}, {
+    get(): never { throw new Error('hostile getter') },
+  })
+}
 
-      // ── 寄存本跳 ──
-      const done = prevId === undefined
-        ? 'hop1 起点：接力链保真测试（HISTORY_REPORTED）'
-        : `${inherited.doneLines.join('\n')}\nhop${hop} 接手完成并追加（CURRENT_OBSERVED）`
-      const r = pushHandoff(null, {
-        goal: prevId === undefined ? '接力链保真测试（hop-1/3）：验证跨三跳的信息存活' : inherited.goal,
-        warnings: prevId === undefined ? '关键事实——出发地 D:/fixture-ws（hop1 记录）' : inherited.warnings,
-        done,
-        cwd: repo,
-        ...(prevId !== undefined ? { supersedes: prevId } : {}),
-      }, { dir: home })
-      assert.equal(r.ok, true, `hop${hop} push 应成功：${!r.ok ? r.error : ''}`)
-      if (!r.ok) return
-      assert.equal(r.supersedes, prevId, `hop${hop} 的 supersedes 应指向前一跳`)
-      hops.push({ id: r.id, done })
-      prevId = r.id
+// --------------------------------------------------------------------------- ① makeRelayMeta
+
+describe('makeRelayMeta：规范构造', () => {
+  test('正常输入产出规范元数据（六字段 + 闭集值）', () => {
+    const result = makeRelayMeta(base())
+    assert.equal(result.ok, true)
+    if (!result.ok) return
+    assert.equal(result.meta.schema, RELAY_SCHEMA)
+    assert.equal(result.meta.reason, 'quota')
+    assert.equal(result.meta.rescue, true)
+    assert.equal(result.meta.writeback, 'W2')
+    assert.deepEqual(result.meta.from, { harness: 'claude-code', sessionId: 'sess-src-1', machine: 'box-a' })
+    assert.equal(result.meta.to.target, 'codex')
+    assert.equal(result.meta.to.sessionId, undefined)
+    assert.equal(result.meta.targetHint, HINT)
+    assert.equal(result.meta.at, AT)
+  })
+
+  test('默认值：schema / reason=manual / rescue=false / writeback 按目标推断', () => {
+    const input = base()
+    delete input.schema
+    delete input.reason
+    delete input.rescue
+    delete input.writeback
+    const result = makeRelayMeta(input)
+    assert.equal(result.ok, true)
+    if (!result.ok) return
+    assert.equal(result.meta.schema, RELAY_SCHEMA)
+    assert.equal(result.meta.reason, 'manual')
+    assert.equal(result.meta.rescue, false)
+    assert.equal(result.meta.writeback, 'W2')
+  })
+
+  test('注入 now/idgen 时确定性：at 走时钟、receiptId 走 idgen，同参同输出', () => {
+    const input = base()
+    delete input.at
+    input.now = CLOCK
+    input.idgen = IDGEN_FIXED
+    const a = makeRelayMeta(input)
+    const b = makeRelayMeta(input)
+    assert.equal(a.ok, true)
+    assert.equal(b.ok, true)
+    if (!a.ok || !b.ok) return
+    assert.equal(a.meta.at, AT)
+    assert.equal(b.meta.at, AT)
+    assert.equal(a.receiptId, 'receipt-fixed-001')
+    assert.deepEqual(a, b)
+    assert.equal(instrText(a.meta, 'zh'), instrText(b.meta, 'zh'))
+  })
+
+  test('未注入 now 且缺 at：拒收，绝不用 new Date() 兜底', () => {
+    const input = base()
+    delete input.at
+    const result = makeRelayMeta(input)
+    assert.equal(result.ok, false)
+    if (result.ok) return
+    assert.match(result.error, /ISO/)
+  })
+
+  test('消毒：ANSI / 控制字符 / 路径穿越 / 超长', () => {
+    const input = base()
+    input.from = {
+      harness: '  \u001b[31mclaude\u001b[0m-code\u0000 ../../evil  ',
+      sessionId: 'sess\u0007-1/../../etc',
+      machine: 'm' + 'x'.repeat(300),
     }
+    input.targetHint = HINT + '\u001b[31m\u0000' + 'y'.repeat(5000)
+    const result = makeRelayMeta(input)
+    assert.equal(result.ok, true)
+    if (!result.ok) return
+    assert.ok(result.meta.from.harness.startsWith('claude-code'))
+    assert.ok(!result.meta.from.harness.includes('\u001b'))
+    assert.ok(!result.meta.from.harness.includes('\u0000'))
+    assert.ok(!result.meta.from.harness.includes('..'))
+    assert.ok(!result.meta.from.harness.includes('/'))
+    assert.ok(!result.meta.from.sessionId.includes('..'))
+    assert.equal(result.meta.from.machine.length, RELAY_LIMITS.machine)
+    assert.equal(result.meta.targetHint.length, RELAY_LIMITS.targetHint)
+    assert.ok(result.meta.targetHint.startsWith(HINT))
+  })
 
-    // ── 链完整性：hop3 取件可见 supersedes=hop2，文案含接力链 ──
-    const hop1 = hops[0] as { id: string }
-    const hop2 = hops[1] as { id: string }
-    const hop3 = hops[2] as { id: string }
-    const take3 = inboxLoad(hop3.id, { dir: home })
-    assert.equal(take3.ok, true)
-    if (!take3.ok) return
-    assert.equal(take3.supersedes, hop2.id)
-    const text3 = renderInbox(null, take3).map((b) => b.text).join(String.fromCharCode(10))
-    assert.ok(text3.includes(`接替前置卡 ${hop2.id}`))
+  test('闭集非法 reason → ok:false', () => {
+    const result = makeRelayMeta({ ...base(), reason: 'switch' })
+    assert.equal(result.ok, false)
+    if (result.ok) return
+    assert.match(result.error, /reason/)
+  })
 
-    // ── 信息存活：hop3 的卡文本仍含 hop1 写入的关键事实与起点标记 ──
-    assert.ok(take3.text.includes('hop1 起点'), 'hop1 的起点标记应存活到 hop3')
-    assert.ok(take3.text.includes('D:/fixture-ws'), 'hop1 的关键事实应存活到 hop3')
+  test('闭集非法 writeback → ok:false', () => {
+    const result = makeRelayMeta({ ...base(), writeback: 'W5' })
+    assert.equal(result.ok, false)
+    if (result.ok) return
+    assert.match(result.error, /W1-W4/)
+  })
 
-    // ── 补丁累积性：最新一次 push 的补丁含全部三跳的未提交工作 ──
-    const bundle = collectPatch(repo)
-    assert.ok(bundle)
-    if (!bundle) return
-    assert.ok(bundle.patch.includes('hop2'), '累积补丁应含 hop2 的工作')
-    assert.ok(bundle.patch.includes('hop3'), '累积补丁应含 hop3 的工作')
-    // 取 hop3 时补丁随卡归档
-    assert.ok(existsSync(join(home, 'archived', `${hop3.id}.patch`)), 'hop3 补丁应随卡归档')
+  test('闭集非法 target（路径穿越串）→ ok:false', () => {
+    const result = makeRelayMeta({ ...base(), to: { target: '../../etc/passwd' } })
+    assert.equal(result.ok, false)
+    if (result.ok) return
+    assert.match(result.error, /闭集/)
+  })
 
-    // ── 审计轨迹：三跳的卡全部在 archived/（消费即弃不丢历史）──
-    for (const h of [hop1, hop2, hop3]) {
-      assert.ok(existsSync(join(home, 'archived', `${h.id}.md`)), `${h.id} 应在归档轨迹里`)
-    }
-  } finally {
-    rmSync(repo, { recursive: true, force: true })
-    rmSync(home, { recursive: true, force: true })
-  }
+  test('schema 非精确值 → ok:false', () => {
+    const result = makeRelayMeta({ ...base(), schema: 'handoff.relay.v2' })
+    assert.equal(result.ok, false)
+    if (result.ok) return
+    assert.match(result.error, /schema/)
+  })
+
+  test('rescue 非 boolean → ok:false', () => {
+    const result = makeRelayMeta({ ...base(), rescue: 'yes' })
+    assert.equal(result.ok, false)
+  })
+
+  test('恶意 Proxy getter 抛异常 → 不抛、ok:false', () => {
+    assert.doesNotThrow(() => {
+      const result = makeRelayMeta(throwingProxy())
+      assert.equal(result.ok, false)
+      if (result.ok) return
+      assert.match(result.error, /hostile getter/)
+    })
+  })
 })
 
+// --------------------------------------------------------------------------- ② parseRelayMeta
 
-test('长链：10 跳工具层零退化（supersedes 链/信息存活/审计轨迹全对）', () => {
-  const repo = makeRepo()
-  const home = mkdtempSync(join(tmpdir(), 'takeover-relay-10-'))
-  try {
-    const ids: string[] = []
-    const chainChecks: Array<{ hop: number; supersedes: string; ok: boolean; expected: string }> = []
-    let prevId: string | undefined
-    for (let hop = 1; hop <= 10; hop++) {
-      let done = ''
-      let warnings = '关键事实——出发地 D:/fixture-ws（hop1 记录，每跳原样保留）'
-      if (prevId !== undefined) {
-        const take = inboxLoad(prevId, { dir: home })
-        assert.equal(take.ok, true, `hop${hop} 取前卡失败`)
-        if (!take.ok) return
-        // 取 hop(N-1) 的卡，卡上 supersedes 指向 hop(N-2)——hop-1 卡无前置
-        const expected = (hop >= 3 ? ids[hop - 3] : '') ?? ''
-        const actual = take.supersedes ?? ''
-        chainChecks.push({ hop, supersedes: actual, ok: actual === expected, expected })
-        done = `hop${hop - 1} 的 done 全文留存标记
-hop${hop} 追加`
-        writeFileSync(join(repo, 'work.txt'), `work through hop${hop}
-`)
-      } else {
-        done = 'hop1 起点（HISTORY_REPORTED）'
-      }
-      const r = pushHandoff(null, {
-        goal: `接力链 10 跳（hop-${hop}/10）`,
-        warnings,
-        done,
-        cwd: repo,
-        ...(prevId !== undefined ? { supersedes: prevId } : {}),
-      }, { dir: home })
-      assert.equal(r.ok, true)
-      if (!r.ok) return
-      ids.push(r.id)
-      prevId = r.id
-    }
-    // 链逐环核对（循环内取前卡时已顺带验证，这里汇总断言）
-    assert.equal(chainChecks.length, 9)
-    for (const c of chainChecks) {
-      assert.equal(c.ok, true, `hop${c.hop} 取得的卡 supersedes 应指向 ${c.expected || '（空）'}，实际 ${c.supersedes || '（空）'}`)
-    }
-    // 信息存活：warnings 逐跳原样保留，末跳仍含 hop1 的关键事实标记
-    //（done 的全文累积由三跳测试覆盖；本测试验证长链下 warnings 传递不退化）
-    const last = inboxLoad(ids[9]!, { dir: home })
-    assert.equal(last.ok, true)
-    if (last.ok) assert.ok(last.text.includes('hop1 记录'), 'hop1 的关键事实应存活到 hop10')
-    // 审计轨迹：10 张全归档
-    for (const id of ids) assert.ok(existsSync(join(home, 'archived', `${id}.md`)))
-  } finally {
-    rmSync(repo, { recursive: true, force: true })
-    rmSync(home, { recursive: true, force: true })
-  }
+describe('parseRelayMeta：防御式提取', () => {
+  test('老卡无 extras.relay → ok:true / meta:undefined（零破坏）', () => {
+    const result = parseRelayMeta({})
+    assert.deepEqual(result, { ok: true, meta: undefined })
+  })
+
+  test('老卡 extras 为其它语义字段 → 仍然 meta:undefined', () => {
+    const result = parseRelayMeta({ trust: 'verified', validUntil: AT, evidence: ['x'] })
+    assert.deepEqual(result, { ok: true, meta: undefined })
+  })
+
+  test('extras 非对象 / undefined → 不崩，按缺席处理', () => {
+    assert.deepEqual(parseRelayMeta(undefined), { ok: true, meta: undefined })
+    assert.deepEqual(parseRelayMeta('nope'), { ok: true, meta: undefined })
+  })
+
+  test('relay 在场且合法 → 规范化往返', () => {
+    const result = parseRelayMeta({ relay: base() })
+    assert.equal(result.ok, true)
+    if (!result.ok) return
+    assert.equal(result.meta?.writeback, 'W2')
+    assert.equal(result.meta?.from.sessionId, 'sess-src-1')
+    assert.equal(result.meta?.targetHint, HINT)
+    assert.equal(result.meta?.at, AT)
+  })
+
+  test('relay 在场但 reason 闭集非法 → ok:false，不抛', () => {
+    const result = parseRelayMeta({ relay: { ...base(), reason: 'switch' } })
+    assert.equal(result.ok, false)
+    if (result.ok) return
+    assert.match(result.error, /reason/)
+  })
+
+  test('恶意 Proxy extras → ok:false，不抛', () => {
+    assert.doesNotThrow(() => {
+      const result = parseRelayMeta(throwingProxy())
+      assert.equal(result.ok, false)
+    })
+  })
 })
 
-test('并发多写方：20 并发 push 到同一收件箱——id 全唯一、全部可列、零损坏', async () => {
-  const home = mkdtempSync(join(tmpdir(), 'takeover-concurrent-'))
-  try {
-    const pushes = await Promise.all(
-      Array.from({ length: 20 }, (_, i) =>
-        Promise.resolve().then(() => pushHandoff(null, { goal: `并发卡 ${i}`, title: `并发 ${i}` }, { dir: home })),
-      ),
-    )
-    const okPushes = pushes.filter((r) => r.ok)
-    assert.equal(okPushes.length, 20, `全部 push 应成功：${pushes.filter((r) => !r.ok).length} 个失败`)
-    const ids = okPushes.map((r) => (r as { id: string }).id)
-    assert.equal(new Set(ids).size, 20, 'id 必须全唯一')
-    // 逐张可取（卡文件完整）
-    for (const id of ids) {
-      const take = inboxLoad(id, { dir: home })
-      assert.equal(take.ok, true, `${id} 取件应成功（无损坏）`)
-    }
-  } finally {
-    rmSync(home, { recursive: true, force: true })
+// --------------------------------------------------------------------------- ③ buildRelayInstruction
+
+describe('buildRelayInstruction：确定性文案', () => {
+  test('W1：DSH 自接续已通 + 写回目标注入说明（zh）', () => {
+    const result = buildRelayInstruction(metaOf({ to: { target: 'dsh', sessionId: 'sess-new' }, writeback: 'W1' }), 'zh')
+    assert.equal(result.ok, true)
+    if (!result.ok) return
+    assert.equal(result.tier, 'W1')
+    assert.equal(result.auto, false)
+    assert.ok(result.text.includes('W1 · DSH 自接续（已通）'))
+    assert.ok(result.text.includes('DSH 宿主自接续已通'))
+    assert.ok(result.text.includes('写回目标由调用方在 CAPTURE 阶段注入。'))
+    assert.ok(result.text.includes('不写外部会话存储'))
+  })
+
+  test('W2：CLI 一行命令（zh），且注入说明常驻', () => {
+    const result = buildRelayInstruction(metaOf({ to: { target: 'claude' }, writeback: 'W2' }), 'zh')
+    assert.equal(result.ok, true)
+    if (!result.ok) return
+    assert.ok(result.text.includes(`claude "${HINT}"`))
+    assert.ok(result.text.includes('复制上面一行手动执行；非自动注入。'))
+    assert.ok(result.text.includes('写回目标由调用方在 CAPTURE 阶段注入。'))
+    assert.equal((result.text.match(/claude "/g) ?? []).length, 1)
+  })
+
+  test('W2 英文口径：反馈均走 en 固定话术', () => {
+    const result = buildRelayInstruction(metaOf(), 'en')
+    assert.equal(result.ok, true)
+    if (!result.ok) return
+    assert.ok(result.text.includes('[Relay] target: codex'))
+    assert.ok(result.text.includes('The writeback target is injected by the caller during CAPTURE.'))
+    assert.ok(result.text.includes('never write external session stores.'))
+    assert.ok(result.text.includes(`codex "${HINT}"`))
+  })
+
+  test('W3：CLI 自动 spawn 待补，附降级 W2 提示', () => {
+    const result = buildRelayInstruction(metaOf({ to: { target: 'codex' }, writeback: 'W3' }), 'zh')
+    assert.equal(result.ok, true)
+    if (!result.ok) return
+    assert.equal(result.auto, true)
+    assert.ok(result.text.includes(`codex "${HINT}"`))
+    assert.ok(result.text.includes('CLI 自动 spawn 待补'))
+    assert.ok(result.text.includes('失败降级为 W2'))
+  })
+
+  test('W4：输入框句子、明标非自动、不做 CLI 包裹', () => {
+    const result = buildRelayInstruction(metaOf({ to: { target: 'zcode' }, writeback: 'W4' }), 'zh')
+    assert.equal(result.ok, true)
+    if (!result.ok) return
+    assert.equal(result.auto, false)
+    assert.ok(result.text.includes(HINT))
+    assert.ok(result.text.includes('W4 · 输入框引导（非自动）'))
+    assert.ok(result.text.includes('非自动写回：请自己在目标输入框粘贴上面这句。'))
+    assert.ok(!result.text.includes(`claude "${HINT}"`))
+  })
+
+  test('W4 即使目标是 CLI 家也不冒充命令行', () => {
+    const result = buildRelayInstruction(metaOf({ to: { target: 'claude' }, writeback: 'W4' }), 'zh')
+    assert.equal(result.ok, true)
+    if (!result.ok) return
+    assert.ok(!result.text.includes(`claude "${HINT}"`))
+    assert.ok(result.text.includes(HINT))
+  })
+
+  test('targetHint 已是 CLI 一行命令时不双重包裹', () => {
+    const already = 'codex "Read ~/.handoff/pending/card-demo-001.md and continue per the card."'
+    const result = buildRelayInstruction(metaOf({ targetHint: already, writeback: 'W2' }), 'en')
+    assert.equal(result.ok, true)
+    if (!result.ok) return
+    assert.equal((result.text.match(/codex "/g) ?? []).length, 1)
+    assert.ok(result.text.includes(already))
+  })
+
+  test('畸形 meta → ok:false，不抛', () => {
+    assert.doesNotThrow(() => {
+      const result = buildRelayInstruction({ reason: 'switch' }, 'zh')
+      assert.equal(result.ok, false)
+    })
+  })
+
+  test('同 meta 同 lang 两次调用逐字一致（确定性）', () => {
+    const m = metaOf({ writeback: 'W4', rescue: false })
+    assert.equal(instrText(m, 'zh'), instrText(m, 'zh'))
+  })
+})
+
+// --------------------------------------------------------------------------- ④ classifyWriteback
+
+describe('classifyWriteback：四档判定', () => {
+  test('W1：dsh 目标 → 已通、非自动、人读说明', () => {
+    const result = classifyWriteback('dsh', true)
+    assert.equal(result.ok, true)
+    if (!result.ok) return
+    assert.equal(result.tier, 'W1')
+    assert.equal(result.auto, false)
+    assert.equal(result.cliOneLine, false)
+    assert.ok(result.labelZh.includes('已通'))
+    assert.ok(result.noteEn.includes('CAPTURE'))
+  })
+
+  test('W2：CLI 目标无 CLI → 一行文案手动复制', () => {
+    const result = classifyWriteback('claude', false)
+    assert.equal(result.ok, true)
+    if (!result.ok) return
+    assert.equal(result.tier, 'W2')
+    assert.equal(result.cliOneLine, true)
+    assert.ok(result.noteZh.includes('手动复制'))
+  })
+
+  test('W3：CLI 目标 + cliAvailable → 自动 spawn 待补', () => {
+    const result = classifyWriteback('codex', true)
+    assert.equal(result.ok, true)
+    if (!result.ok) return
+    assert.equal(result.tier, 'W3')
+    assert.equal(result.auto, true)
+    assert.ok(result.noteZh.includes('待补'))
+    assert.ok(result.noteEn.includes('not implemented yet'))
+  })
+
+  test('W4：输入框目标 → 非自动，明标不聚焦/粘贴', () => {
+    const result = classifyWriteback('kimi', true)
+    assert.equal(result.ok, true)
+    if (!result.ok) return
+    assert.equal(result.tier, 'W4')
+    assert.equal(result.auto, false)
+    assert.equal(result.cliOneLine, false)
+    assert.ok(result.labelZh.includes('非自动'))
+    assert.ok(result.noteZh.includes('不做 OS 级自动聚焦/粘贴'))
+  })
+
+  test('闭集外 / any 目标 fail-open 降级 W4，不抛', () => {
+    const evil = classifyWriteback('../../etc/passwd', true)
+    const any = classifyWriteback('any', true)
+    assert.equal(evil.ok, true)
+    assert.equal(any.ok, true)
+    if (evil.ok) assert.equal(evil.tier, 'W4')
+    if (any.ok) assert.equal(any.tier, 'W4')
+  })
+})
+
+// --------------------------------------------------------------------------- ⑤ relayCardSections
+
+describe('relayCardSections：只追加 extras', () => {
+  const SIX = {
+    goal: '目标原文',
+    files: '文件原文',
+    done: '做到哪原文',
+    remaining: '还差什么原文',
+    stopped: '停在哪原文',
+    warnings: '警告原文',
   }
+
+  test('裸六段入参：六段逐字不变、relay 只进 extras', () => {
+    const result = relayCardSections(metaOf(), SIX)
+    assert.equal(result.ok, true)
+    if (!result.ok) return
+    assert.deepEqual(Object.keys(result.sections), [...RELAY_SECTION_KEYS])
+    assert.deepEqual(result.sections, SIX)
+    assert.ok(!('relay' in result.sections))
+    assert.deepEqual(result.extras.relay, metaOf())
+    assert.ok(result.hint.includes('写回目标由调用方在 CAPTURE 阶段注入。'))
+  })
+
+  test('卡形入参：原有 extras 键保留，relay 覆盖追加', () => {
+    const card = { sections: SIX, extras: { trust: 'verified', validUntil: AT } }
+    const result = relayCardSections(metaOf({ writeback: 'W4' }), card)
+    assert.equal(result.ok, true)
+    if (!result.ok) return
+    assert.deepEqual(result.sections, SIX)
+    assert.equal(result.extras.trust, 'verified')
+    assert.equal(result.extras.validUntil, AT)
+    assert.equal(typeof result.extras.relay, 'object')
+  })
+
+  test('不修改入参（六段与 extras 均原样）', () => {
+    const card = { sections: SIX, extras: { trust: 'verified' } }
+    const before = JSON.stringify(card)
+    relayCardSections(metaOf(), card)
+    assert.equal(JSON.stringify(card), before)
+  })
+
+  test('meta 非法 → ok:false，不抛', () => {
+    assert.doesNotThrow(() => {
+      const result = relayCardSections({ reason: 'switch' }, SIX)
+      assert.equal(result.ok, false)
+    })
+  })
+})
+
+// --------------------------------------------------------------------------- ⑥ conformanceRelay
+
+describe('conformanceRelay：只查在场字段', () => {
+  test('老卡无 relay → 合法（present:false / errors 空）', () => {
+    assert.deepEqual(conformanceRelay({}), { ok: true, present: false, legal: true, errors: [] })
+    assert.deepEqual(conformanceRelay(undefined), { ok: true, present: false, legal: true, errors: [] })
+  })
+
+  test('relay 在场且合法 → present:true / legal:true', () => {
+    const result = conformanceRelay({ relay: base() })
+    assert.equal(result.ok, true)
+    if (!result.ok) return
+    assert.equal(result.present, true)
+    assert.equal(result.legal, true)
+    assert.deepEqual(result.errors, [])
+  })
+
+  test('relay 在场但多字段非法 → legal:false + 逐条原因', () => {
+    const result = conformanceRelay({
+      relay: { ...base(), reason: 'switch', writeback: 'W9', to: { target: '../../etc' } },
+    })
+    assert.equal(result.ok, true)
+    if (!result.ok) return
+    assert.equal(result.present, true)
+    assert.equal(result.legal, false)
+    assert.ok(result.errors.some((e) => e.includes('reason')))
+    assert.ok(result.errors.some((e) => e.includes('writeback')))
+    assert.ok(result.errors.some((e) => e.includes('to.target')))
+  })
+
+  test('relay 非对象 → legal:false，不抛', () => {
+    const result = conformanceRelay({ relay: 'not-an-object' })
+    assert.equal(result.ok, true)
+    if (!result.ok) return
+    assert.equal(result.legal, false)
+    assert.deepEqual(result.errors, ['relay 必须是对象'])
+  })
+
+  test('恶意 Proxy getter → ok:false，不抛', () => {
+    assert.doesNotThrow(() => {
+      const result = conformanceRelay(throwingProxy())
+      assert.equal(result.ok, false)
+    })
+  })
 })

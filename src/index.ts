@@ -301,3 +301,21 @@ export type {
 export {
   escHtml, renderDecisionStrip, renderTeamPanel, renderDeviceConsole, renderDriftBlock, renderV3Console, recoveryCardView,
 } from './v3-view.ts'
+// ---------------------------------------------------------------------------
+// 爆款点数据面（三个独立纯函数模块，零新依赖/零新工具名/fail-open）：
+// 额度接力 relay / 会话磁盘账单 disk-bill / 可视化抢救报告 rescue-report。
+// 接线在 server 只读端点与消费方面，本导出面让三模块进入 build 产物、对外可用。
+// ---------------------------------------------------------------------------
+export {
+  RELAY_SCHEMA, RELAY_EXTRA_KEY, RELAY_REASONS, WRITEBACK_TIERS, RELAY_TARGETS,
+  CLI_RELAY_TARGETS, RELAY_SECTION_KEYS, RELAY_LIMITS,
+  makeRelayMeta, parseRelayMeta, buildRelayInstruction, classifyWriteback, relayCardSections, conformanceRelay,
+} from './relay.ts'
+export type { RelayMeta, RelayMetaInput, WritebackClass } from './relay.ts'
+export {
+  classifyDir, attributeSession, buildBill, planQuarantine, billCardSections, renderBillMarkdown,
+} from './disk-bill.ts'
+export type { DirEntry, SessionSignature, DiskBill } from './disk-bill.ts'
+export {
+  renderRescueReport, rescueReportMarkdown, parseRescueDiff, sanitizeRescueText, escHtml as escRescueHtml,
+} from './rescue-report.ts'

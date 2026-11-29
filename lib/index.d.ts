@@ -1041,12 +1041,12 @@ export declare function runFlightcheckSafe(sections: FlightcheckSections, opts?:
 //#endregion
 //#region src/receipt.d.ts
 /** evidence 四态 = flightcheck 登记四态闭集（re-export 保持单一出处） */
-type EvidenceState = ClaimState;
+type EvidenceState$1 = ClaimState;
 /** 单条延续证据（extras.receipt.evidence 的条目形态） */
 interface ReceiptEvidence {
   /** 证据陈述（净化单行 + 截断；done 段逐条带四态标注回显） */
   claim: string;
-  state: EvidenceState;
+  state: EvidenceState$1;
 }
 /** 回执卡 extras.receipt 契约（字段只此五件） */
 interface ReceiptExtras {
@@ -2862,7 +2862,7 @@ export declare function dismissPending(id: string, dir?: string): {
 };
 //#endregion
 //#region src/browser-view.d.ts
-type Lang = 'zh' | 'en';
+type Lang$1 = 'zh' | 'en';
 /** 交接出去的接收方（any = 不指定，任何 agent 可取）——providers.ts 注册表派生：
  * outboundEligible 的 provider 依声明序排在 any 之后。交接目标与读取器两轴独立
  * （gemini 是读取器但不进交接目标，注册表显式声明）。 */
@@ -2880,11 +2880,11 @@ export declare const OUTBOUND_LABELS: Record<OutboundTarget, {
 /** 投进当前会话的寄存指令（queue 模式打给本会话的 agent）。
  * 两行式（同 depositCommand 的换行纪律）：引用/命令行在前，指示行在后；
  * 指定了接收方时第二行带上「接收方：xxx」——目标选择必须真实影响投出去的内容。 */
-export declare function outboundCommand(lang: Lang, targetLabel?: string): string;
+export declare function outboundCommand(lang: Lang$1, targetLabel?: string): string;
 /** 对面取卡指引：在目标 agent 的输入框里粘贴这句话，它读完卡即接手。
  * CLI 系给可直接启动的一行命令；输入框系给同句。路径用 ~（POSIX/Windows 均按
  * 目标 agent 的 home 展开习惯），卡 id 恒在句中。 */
-export declare function pickupCommand(target: string, id: string, lang: Lang): string;
+export declare function pickupCommand(target: string, id: string, lang: Lang$1): string;
 /** 字数人性化：7426 → 7.3K；1200000 → 1.2M；<1000 原样。统计条不再出现 6 位数字墙。 */
 export declare function humanChars(n: number): string;
 //#endregion
@@ -4584,10 +4584,414 @@ export declare function renderV3Console(parts: {
   drift?: unknown;
 }): string;
 //#endregion
+//#region src/relay.d.ts
+/**
+ * 额度接力（PLAN-VIRAL-A-RELAY · 🅰️「AI 断气了，换个模型接着跑」）契约与文案纯函数模块。
+ *
+ * 只做「数据契约 + 确定性文案 + 分档判定 + 只读一致性检查」，不碰 I/O：
+ * - **零新依赖 / 自包含**：不 import browser-view.ts / providers.ts / tools.ts，也不引任何
+ *   npm 包；pickupCommand 的语义（CLI 一行 vs 输入框句子）在本模块内等价重写，
+ *   输出逐字可复现，调用方无需为文案耦合浏览器视图；
+ * - **只加 extras 字段**：接力元数据只挂 `extras.relay`，六段卡面语义零变化；老卡无该
+ *   字段时 `parseRelayMeta` / `conformanceRelay` 一律放行（缺字段 = 合法），不破坏存量；
+ * - **fail-open**：所有导出入口包 try/catch，只返回 `{ ok:true, ... } | { ok:false, error }`，
+ *   绝不 throw 到调用方；畸形输入 / 恶意 Proxy 一律给可解释的 error；
+ * - **纯函数**：不读盘、不写盘、不取当前时刻、不掷随机。需要「现在」与 id 时由调用方
+ *   注入 `now` / `idgen`（注入失败不影响元数据本身）；未注入 `at` 即拒收，绝不 `new Date()`
+ *   兜底——生产端填时刻，是方案 §4.1 的硬纪律；
+ * - **T8 红线**：本模块不写任何外部会话存储，也不 spawn CLI；W3 只是「待补」判定文案，
+ *   真正的写回由 CAPTURE 阶段调用方注入目标后另行编排；
+ * - **闭集**：schema 精确值、reason 三值、writeback 四档、target 闭集、六段段名闭集；
+ * - **消毒**：ANSI CSI/OSC 剥离、C0/C1 控制字符剥离、路径穿越中和（`..` / 路径分隔符）、
+ *   空白折叠与超长截断；句子消毒保留 `~/.handoff/pending/<id>.md` 的取卡语义；
+ * - **文案 zh/en 双口径**：同一函数两语言固定话术，确定性拼接，无运行时语言探测。
+ *
+ * @module dsh-takeover/relay
+ */
+/** 接力元数据 schema 精确值（闭集校验，不接受近似/版本模糊匹配） */
+export declare const RELAY_SCHEMA: 'handoff.relay.v1';
+/** extras 中接力字段的唯一键名（生产端 / 解析端 / conformance 共用单一出处） */
+export declare const RELAY_EXTRA_KEY: 'relay';
+/** 接力成因闭集：额度耗尽 / 上下文炸窗 / 主动换模型 */
+export declare const RELAY_REASONS: readonly ['quota', 'context', 'manual'];
+type RelayReason = (typeof RELAY_REASONS)[number];
+/**
+ * 写回四档闭集（对齐方案 §3.2 的 W1-W4）：
+ * W1=DSH 宿主自接续（已通）；W2=CLI 一行文案（手动复制）；
+ * W3=CLI 自动 spawn（待补，失败降级 W2）；W4=输入框引导（明标非自动）。
+ */
+export declare const WRITEBACK_TIERS: readonly ['W1', 'W2', 'W3', 'W4'];
+type WritebackTier = (typeof WRITEBACK_TIERS)[number];
+/**
+ * 接力目标闭集（本地自持，不 import providers.ts）：any 不指定；dsh 宿主自接续；
+ * 四家 CLI 一行形态；其余为输入框引导型。闭集外目标由 classifyWriteback 降级 W4，
+ * 由 makeRelayMeta 拒收（生产端必须先归一化）。
+ */
+export declare const RELAY_TARGETS: readonly ['any', 'dsh', 'claude', 'codex', 'opencode', 'grok', 'zcode', 'pi', 'workbuddy', 'cursor', 'gemini', 'kimi'];
+type RelayTarget = (typeof RELAY_TARGETS)[number];
+/** 有 CLI 一行形态的目标（与 browser-view.ts pickupCommand 的四家 switch 分支一致） */
+export declare const CLI_RELAY_TARGETS: readonly ['claude', 'codex', 'opencode', 'grok'];
+/** 六段卡段名闭集（与 handoff-schema.ts SECTION_KEYS 逐字一致，本地自持） */
+export declare const RELAY_SECTION_KEYS: readonly ['goal', 'files', 'done', 'remaining', 'stopped', 'warnings'];
+/** 字段上限（chars）：single source of truth，conformance 与消毒共用 */
+export declare const RELAY_LIMITS: {
+  readonly schema: 64;
+  readonly harness: 64;
+  readonly sessionId: 160;
+  readonly machine: 128;
+  readonly target: 64;
+  readonly targetHint: 2000;
+  readonly at: 64;
+};
+type Lang = 'zh' | 'en';
+interface RelayFrom {
+  harness: string;
+  sessionId: string;
+  machine: string;
+}
+/** to.sessionId 可选：DSH 自接续建新会话时由调用方注入；`any` 目标不需要 */
+interface RelayTo {
+  target: RelayTarget;
+  sessionId?: string;
+}
+/** 规范化后的 relay 元数据（所有字段已消毒 / 闭集校验 / 默认值填齐） */
+interface RelayMeta {
+  schema: typeof RELAY_SCHEMA;
+  from: RelayFrom;
+  to: RelayTo;
+  reason: RelayReason;
+  rescue: boolean;
+  targetHint: string;
+  at: string;
+  writeback: WritebackTier;
+}
+/** 生产端输入：字段允许任意形态，内部防御式归一；now/idgen 仅注入用，不进元数据 */
+interface RelayMetaInput {
+  schema?: unknown;
+  from?: unknown;
+  to?: unknown;
+  reason?: unknown;
+  rescue?: unknown;
+  targetHint?: unknown;
+  at?: unknown;
+  writeback?: unknown;
+  /** 推断默认 writeback 时是否把 CLI 视为可用（仅 W2/W3 分档用） */
+  cliAvailable?: unknown;
+  /** 注入时钟：at 缺席时用其 toISOString()，保持确定性 */
+  now?: () => Date;
+  /** 注入 id 生成器：仅生成结果里的回执 id，不写任何外部存储 */
+  idgen?: () => string;
+}
+type MakeRelayMetaResult = {
+  ok: true;
+  meta: RelayMeta;
+  receiptId?: string;
+} | {
+  ok: false;
+  error: string;
+};
+type ParseRelayMetaResult = {
+  ok: true;
+  meta: RelayMeta | undefined;
+} | {
+  ok: false;
+  error: string;
+};
+type BuildRelayInstructionResult = {
+  ok: true;
+  text: string;
+  tier: WritebackTier;
+  auto: boolean;
+} | {
+  ok: false;
+  error: string;
+};
+interface WritebackClass {
+  ok: true;
+  tier: WritebackTier;
+  target: string;
+  /** 是否自动写回：只有 W3 为 true，且明确标注「待补」 */
+  auto: boolean;
+  /** 是否产出 CLI 一行命令形态 */
+  cliOneLine: boolean;
+  labelZh: string;
+  labelEn: string;
+  noteZh: string;
+  noteEn: string;
+}
+type ClassifyWritebackResult = WritebackClass | {
+  ok: false;
+  error: string;
+};
+type RelayCardSectionsResult = {
+  ok: true;
+  sections: Record<string, unknown>;
+  extras: Record<string, unknown>;
+  hint: string;
+} | {
+  ok: false;
+  error: string;
+};
+type ConformanceRelayResult = {
+  ok: true;
+  present: boolean;
+  legal: boolean;
+  errors: string[];
+} | {
+  ok: false;
+  error: string;
+};
+/**
+ * 写回分档（纯判定，不执行写回）：
+ * - target=dsh → W1（已通）；
+ * - 四家 CLI 目标 + cliAvailable=true → W3（自动 spawn 待补，诚实降级 W2）；
+ * - 四家 CLI 目标 + 无 CLI → W2（一行文案，手动复制）；
+ * - 其余 / any / 闭集外目标 → W4（输入框引导，明标非自动）。
+ * 闭集外目标不抛、不拒，降级 W4（fail-open）；fail-open 返回 `{ok:false,error}`。
+ */
+export declare function classifyWriteback(target: unknown, cliAvailable?: unknown): ClassifyWritebackResult;
+/** 规范 relay 元数据：消毒 + 闭集校验 + 默认值；不写盘、不取真实时刻、不掷随机。 */
+export declare function makeRelayMeta(input: unknown): MakeRelayMetaResult;
+/**
+ * 从卡的 extras 里防御式提取 relay：老卡无该字段 → `{ok:true, meta:undefined}`（零破坏）；
+ * 字段在场但形态非法 → `{ok:false,error}`；extras 本身畸形（含恶意 Proxy getter 抛异常）
+ * → `{ok:false,error}`。任何情况下不 throw。
+ */
+export declare function parseRelayMeta(extras: unknown): ParseRelayMetaResult;
+/**
+ * 接力指令文本（确定性，零依赖）：在 targetHint 上按 writeback 档位套用
+ * pickupCommand 等价语义——CLI 档给 `<cli> "<sentence>"` 一行命令；输入框档给原句；
+ * DSH 档标注已通；W3 标注「自动 spawn 待补」并提示降级。
+ * 固定尾行标明写回目标由调用方在 CAPTURE 阶段注入 + 诚实边界。
+ */
+export declare function buildRelayInstruction(meta: unknown, lang?: Lang): BuildRelayInstructionResult;
+/**
+ * 在六段卡基础上追加 relay 提示：六段值逐字保留、不重排、不消毒、不改写；
+ * relay 只写进 extras（已有 extras 键全部保留，relay 键被规范化元数据覆盖）。
+ * 兼容两种入参：裸六段 record，或 `{ sections, extras }` 卡形对象。
+ */
+export declare function relayCardSections(meta: unknown, sections: unknown, lang?: Lang): RelayCardSectionsResult;
+/**
+ * conformance：只在 `extras.relay` 在场时检查其合法性；字段缺席（老卡）= 合法且
+ * `present:false`，绝不新增违规。返回报告而非布尔，便于逐条给出人读原因。
+ * 外层畸形 / getter 抛异常 → `{ok:false,error}`，不 throw。
+ */
+export declare function conformanceRelay(extras: unknown): ConformanceRelayResult;
+//#endregion
+//#region src/disk-bill.d.ts
+/** fail-open 返回契约：成功 `{ok:true, ...}`，失败 `{ok:false, error}`，绝不抛 */
+type BillResult<T> = ({
+  ok: true;
+} & T) | {
+  ok: false;
+  error: string;
+};
+/** 目录三态 + 两类特殊标记（闭集；只有 orphan 可进隔离候选） */
+declare const DIR_KINDS: readonly ['orphan', 'active', 'unknown', 'junction', 'annex'];
+type DirKind = (typeof DIR_KINDS)[number];
+/** 证据四态：bytes/mtime=CURRENT_OBSERVED，会话元数据=HISTORY_REPORTED，
+ * 未归因=UNAVAILABLE；MISMATCH 由 IO 层 ledger 核对产出，本纯函数层不生成。 */
+declare const EVIDENCE_STATES: readonly ['CURRENT_OBSERVED', 'HISTORY_REPORTED', 'MISMATCH', 'UNAVAILABLE'];
+type EvidenceState = (typeof EVIDENCE_STATES)[number];
+/** 六段闭集（照 src/handoff-schema.ts SECTION_KEYS；本模块零依赖，值同构） */
+declare const BILL_SECTION_KEYS: readonly ['goal', 'done', 'remaining', 'stopped', 'warnings', 'files'];
+type BillSectionKey = (typeof BILL_SECTION_KEYS)[number];
+/** 隔离计划 schema 标识（dry 描述，不是执行回执） */
+declare const QUARANTINE_PLAN_SCHEMA: 'diskbill/quarantine-plan';
+/** 账单 schema 标识 */
+declare const BILL_SCHEMA: 'diskbill/v1';
+/** 会话署名：结构等价 src/foreign.ts 的 SessionRef 最小面 + turnView 锚点，本模块零依赖 */
+type SessionSignature = {
+  provider?: string;
+  sessionId: string;
+  title?: string;
+  cwd?: string;
+  turnIndex?: number;
+  ts?: string;
+  toolName?: string;
+  matchedBy: 'cwd' | 'file-path' | 'title-keyword';
+  evidence: EvidenceState;
+};
+/** 扫描器产出的目录条目（kind 可由扫描器预标，classifyDir 给出权威判定） */
+type DirEntry = {
+  path: string;
+  bytes: number;
+  createdAt: number;
+  kind: DirKind;
+  sessionRef?: SessionSignature;
+};
+type ClassifyOpts = {
+  /** TTL 阈值（ms），缺省 DEFAULT_TTL_MS */
+  ttlMs?: number;
+  /** 额外视为 active 的精确路径（活进程 cwd / HANDOFF_HOME 内；本模块不探测） */
+  activePaths?: readonly string[];
+  /** 调用方已 lstat 确认为 junction（本模块不探测，只采信标记） */
+  forceJunction?: boolean;
+  /** 调用方已确认为 git-annex（本模块不探测，只采信标记） */
+  forceAnnex?: boolean;
+};
+type ClassifyResult = BillResult<{
+  kind: DirKind;
+  reason: string;
+  isolatable: boolean;
+}>;
+type AttributeResult = BillResult<{
+  matched: boolean;
+  /** 未命中即字段缺席（诚实：不编造会话名 / 轮号） */
+  attribution?: SessionSignature;
+  reason: string;
+}>;
+/** 账单行：Top N 榜单的一项 */
+type BillRow = {
+  /** 路径 sha256 前 12 位：checksum 只吃 id 不吃本地路径（隐私） */
+  id: string;
+  path: string;
+  bytes: number;
+  kind: DirKind;
+  isOrphan: boolean;
+  /** 仅 kind=orphan 且非 junction/annex 才为 true */
+  isolatable: boolean;
+  /** 未署名时字段缺席 */
+  attribution?: SessionSignature;
+  /** 行级主证据：署名成功=HISTORY_REPORTED，未署名=UNAVAILABLE（bytes 本身是 CURRENT_OBSERVED） */
+  evidence: EvidenceState;
+  reason: string;
+};
+type DiskBill = {
+  schema: typeof BILL_SCHEMA;
+  version: 1;
+  /** 由注入的 nowMs 派生，确定性 */
+  generatedAt: string;
+  nowMs: number;
+  /** 按 bytes 降序的 Top N */
+  rows: BillRow[];
+  topN: number;
+  /** 全量扫描合计（不只 Top N） */
+  totalBytes: number;
+  /** 全量可隔离合计（不只 Top N） */
+  recoverableBytes: number;
+  scannedDirs: number;
+  attributedDirs: number;
+  unattributedDirs: number;
+  /** 缺席 / 降级说明（排序后参与 checksum） */
+  missing: string[];
+  checksum: string;
+};
+type QuarantineOpts = {
+  /** 隔离根（HANDOFF_HOME/disk-quarantine）；本模块只拼字符串，不创建目录 */
+  quarantineRoot?: string;
+  /** 扫描批次 id，隔离子目录名；消毒后使用 */
+  scanId?: string;
+  /** 调用方已核实的同卷标记；false/unknown → 整批跳过（EXDEV 不兜底） */
+  sameVolume?: boolean;
+  /** 仅影响计划里的文案状态标记；本函数永远不执行写 */
+  confirmed?: boolean;
+};
+type QuarantineStep = {
+  from: string;
+  to: string;
+  size: number;
+  safeName: string;
+  kind: 'orphan';
+  /** 描述性操作名——本模块绝不执行它 */
+  operation: 'renameSync';
+  note: string;
+};
+type QuarantinePlan = {
+  schema: typeof QUARANTINE_PLAN_SCHEMA;
+  version: 1;
+  /** 恒为 true：本模块只生成计划，不执行 */
+  dryRun: true;
+  /** 来自 opts，仅状态标记，不触发任何写 */
+  confirmed: boolean;
+  sameVolume: boolean;
+  scanId: string;
+  steps: QuarantineStep[];
+  skipped: Array<{
+    path: string;
+    reason: string;
+  }>;
+  totalBytes: number;
+  undoHint: string;
+  notes: string[];
+};
+type BillSections = Record<BillSectionKey, string>;
+/**
+ * 孤儿判定（TTL + 命名规则）与 junction/annex 标记识别。
+ * 只认调用方 lstat 后的 `kind` 预标 / `force*` 标记 / 路径记号，**本函数不探测文件系统**。
+ */
+export declare function classifyDir(entry: unknown, nowMs: unknown, opts?: ClassifyOpts): ClassifyResult;
+/**
+ * 会话署名：用 sessionIndex 把目录映射到「哪家会话、哪一轮」。
+ * 优先级 cwd 精确 > 文件路径 > 标题关键词；无匹配一律 UNAVAILABLE，不编造。
+ */
+export declare function attributeSession(entry: unknown, sessionIndex: unknown): AttributeResult;
+/** 构造吃盘榜（Top N）+ 全量汇总；数字全部来自输入，不编造。 */
+export declare function buildBill(entries: unknown, sessionIndex: unknown, nowMs: unknown): BillResult<{
+  bill: DiskBill;
+}>;
+/**
+ * 隔离候选决策：只对 `kind=orphan` 且非 junction/annex 的项生成**同卷 renameSync 步骤**。
+ * 恒为 dryRun：只描述、不执行、不写盘、不删除；跨卷（EXDEV）整批跳过，不做 copy-delete。
+ */
+export declare function planQuarantine(bill: unknown, opts?: QuarantineOpts): BillResult<{
+  plan: QuarantinePlan;
+}>;
+/** 六段卡草稿：goal=找出凶手 / done=榜单 / remaining=可隔离清单 / stopped=未归因项 /
+ * warnings=示意标注 / files=目录路径。全部值级来自账单，不调 LLM 改写。 */
+export declare function billCardSections(bill: unknown): BillResult<{
+  sections: BillSections;
+}>;
+/** 可截图的榜单 markdown：Top N + GB 数字 + 会话名；首尾固定只读/不删除声明。 */
+export declare function renderBillMarkdown(bill: unknown): BillResult<{
+  markdown: string;
+}>;
+//#endregion
+//#region src/rescue-report.d.ts
+/** 与 client.ts escHtml / v3-view.escHtml 同口径：& < > " ' 全转义；getter 抛错按缺席。 */
+declare function escHtml$1(v: unknown): string;
+/** 剥控制字符（含 \0 / 换行 / ANSI ESC）、折叠空白、trim、限长；垃圾串一律视为缺席。 */
+export declare function sanitizeRescueText(v: unknown, max?: number): string;
+type ParsedRescueDiff = {
+  ok: boolean;
+  /** 非丢失类异常优先呈现 */
+  warnings: string[];
+  lost: string[];
+  /** 只保留 diff 明确给出的字段；缺席即字段不出现 */
+  checksum: {
+    before?: string;
+    after?: string;
+    match?: boolean;
+    beforeValid?: boolean;
+    afterValid?: boolean;
+  };
+  waterline: {
+    beforeRatio?: number;
+    afterRatio?: number;
+    ratioDelta?: number;
+    beforeTotal?: number;
+    afterTotal?: number;
+    totalDelta?: number;
+    beforeWindow?: number;
+    afterWindow?: number;
+  };
+  /** ratioDelta/totalDelta 只是跨机恢复对比项，呈现时必须显式标明非抢出成效 */
+  hasDelta: boolean;
+};
+/**
+ * 防御式提取 diff：接受 {ok:true,diff} 信封或裸 diff；只取明确给的字段，
+ * warnings 优先（调用方应先呈现），ratioDelta 绝不归类为抢救成果。
+ */
+export declare function parseRescueDiff(diff: unknown): ParsedRescueDiff;
+/** 自包含 HTML 片段（面板内组件形态）；任何异常 → 诚实占位片段，绝不 throw。 */
+export declare function renderRescueReport(snapshot: unknown, diff: unknown, opts?: unknown): string;
+/** 同内容 Markdown（可导出/可截图）；异常 → 诚实占位，绝不 throw。 */
+export declare function rescueReportMarkdown(snapshot: unknown, diff: unknown, opts?: unknown): string;
+//#endregion
 //#region src/index.d.ts
 export declare const name = "dsh-takeover";
 export declare const inject: string[];
 export declare function apply(ctx: Context): void;
 //#endregion
-export type { AbsorbArgs, AbsorbDeps, AbsorbEntry, AbsorbResult, AbsorbTargetDef, AddressBucket, AddressedRow, AlmanacLifeboatTarget, AlmanacRelayStats, AlmanacStats, AppendResult, ApplyResult, AutoUpgradeSnapshotOpts, AutoUpgradeSnapshotValue, BackupEntryBlob, BackupManifestRead, BackupResult, BackupRow, CardAxis, CardPayload, ChainStep, ClaimReceipt, ClaimRecord, ClaimState, ConfigCardPayload, ConfigCardResult, ConsumeDistillResult, ContexthealthAction, ContexthealthLevel, ContexthealthProjection, ContexthealthReport, CrossDeviceCard, DeviceInboxGroups, DeviceInboxItem, DeviceInboxView, DeviceInput, DeviceRecord, DeviceRef, DeviceState, DistillProduceResult, DoctorIssue, DoctorKind, DoctorReport, DoctorSeverity, DriftHint, DriftReport, DryRunResult, DshNativeCardStub, EnvBackupStateFile, FlightStamp, FlightVerdict, FlightcheckCheck, FlightcheckOptions, FlightcheckResult, FlightcheckSections, ForeignCandidate, ForeignEnv, ForeignListResult, ForeignListRow, ForeignPreviewResult, ForeignProvider, ForeignReadArgs, ForeignReadResult, ForeignReaders, ForeignResolve, ForeignSkeleton, ForeignSummary, ForeignTurn, HandoffAdapterResult, HandoffAnchorV1, HandoffCardV1, HandoffDiffEntry, HandoffDiffResult, HandoffParseOk, HandoffParseResult, HandoffSectionsV1, HandoffSerializeResult, HandoffSignatureV1, HandoffSourceV1, HandoffValidationResult, HandoffViolation, HippoImportRunResult, HippoLedgerEntry, HippoRunner, HippoSidecarInfo, HistoryItem, InboxHistoryResult, InboxItem, InboxListResult, InboxLoadResult, InboxSearchHit, InboxSearchOptions, InboxSearchResult, InjectArgs, InjectDeps, InjectPlan, InjectPlanItem, InjectPlanResult, InjectResult, InjectTargetDef, LedgerCounts, LedgerWindow, LiveSessionsLike, MakeReceiptParams, MakeReceiptResult, ManifestFileRow, MemoryEntry, MemoryPushArgs, MemoryPushResult, MemorySnapshot, MemorySourceDef, MemorySourceRow, MemoryStoreDef, MemoryStoreEntry, MergeResult, OutboundTarget, ParseResult, PendingRow, PreflightCard, PreflightCheck, PreflightCheckState, PreflightInput, PreflightKind, PreflightVerdict, PreflightWound, ProbeResult, ProduceSnapshotOptions, ProviderRow, PushArgs, PushResult, Receipt, ReceiptCardResult, ReceiptDeps, ReceiptEvidence, ReceiptExtras, RecoveryCardInput, RecoveryCardResult, RecoveryCardTrigger, RecoveryCardValue, RelayChain, RelayLedger, RelayLedgerRecord, RenderReceiptResult, RepoBaseline, RescueDiff, RescueSnapshot, RestoreDiffRow, RestoreResult, ResumeSkillSpec, ScopeFile, SessionControllerLike, SessionFacts, ShareCardInput, ShareManifest, SharePackage, StallCard, StallOptions, StallResult, StallWarning, StoreEntriesRead, SyncConfig, SyncOutcome, SyncStatus, TakeoverMode, TakeoverOutcome, TakeoverState, TakeoverSwitches, TeamWorkerState, TeamWorkerStatus, TimingResult, ToDshResult, Trust, UnjoinedRow, V3AppendResult, V3LoadDevicesResult, V3LoadReceiptsResult, V3LoadTeamResult, VerifyFacts, ZombieEntry };
+export { type AbsorbArgs, type AbsorbDeps, type AbsorbEntry, type AbsorbResult, type AbsorbTargetDef, type AddressBucket, type AddressedRow, type AlmanacLifeboatTarget, type AlmanacRelayStats, type AlmanacStats, type AppendResult, type ApplyResult, type AutoUpgradeSnapshotOpts, type AutoUpgradeSnapshotValue, type BackupEntryBlob, type BackupManifestRead, type BackupResult, type BackupRow, type CardAxis, type CardPayload, type ChainStep, type ClaimReceipt, type ClaimRecord, type ClaimState, type ConfigCardPayload, type ConfigCardResult, type ConsumeDistillResult, type ContexthealthAction, type ContexthealthLevel, type ContexthealthProjection, type ContexthealthReport, type CrossDeviceCard, type DeviceInboxGroups, type DeviceInboxItem, type DeviceInboxView, type DeviceInput, type DeviceRecord, type DeviceRef, type DeviceState, type DirEntry, type DiskBill, type DistillProduceResult, type DoctorIssue, type DoctorKind, type DoctorReport, type DoctorSeverity, type DriftHint, type DriftReport, type DryRunResult, type DshNativeCardStub, type EnvBackupStateFile, type FlightStamp, type FlightVerdict, type FlightcheckCheck, type FlightcheckOptions, type FlightcheckResult, type FlightcheckSections, type ForeignCandidate, type ForeignEnv, type ForeignListResult, type ForeignListRow, type ForeignPreviewResult, type ForeignProvider, type ForeignReadArgs, type ForeignReadResult, type ForeignReaders, type ForeignResolve, type ForeignSkeleton, type ForeignSummary, type ForeignTurn, type HandoffAdapterResult, type HandoffAnchorV1, type HandoffCardV1, type HandoffDiffEntry, type HandoffDiffResult, type HandoffParseOk, type HandoffParseResult, type HandoffSectionsV1, type HandoffSerializeResult, type HandoffSignatureV1, type HandoffSourceV1, type HandoffValidationResult, type HandoffViolation, type HippoImportRunResult, type HippoLedgerEntry, type HippoRunner, type HippoSidecarInfo, type HistoryItem, type InboxHistoryResult, type InboxItem, type InboxListResult, type InboxLoadResult, type InboxSearchHit, type InboxSearchOptions, type InboxSearchResult, type InjectArgs, type InjectDeps, type InjectPlan, type InjectPlanItem, type InjectPlanResult, type InjectResult, type InjectTargetDef, type LedgerCounts, type LedgerWindow, type LiveSessionsLike, type MakeReceiptParams, type MakeReceiptResult, type ManifestFileRow, type MemoryEntry, type MemoryPushArgs, type MemoryPushResult, type MemorySnapshot, type MemorySourceDef, type MemorySourceRow, type MemoryStoreDef, type MemoryStoreEntry, type MergeResult, type OutboundTarget, type ParseResult, type PendingRow, type PreflightCard, type PreflightCheck, type PreflightCheckState, type PreflightInput, type PreflightKind, type PreflightVerdict, type PreflightWound, type ProbeResult, type ProduceSnapshotOptions, type ProviderRow, type PushArgs, type PushResult, type Receipt, type ReceiptCardResult, type ReceiptDeps, type ReceiptEvidence, type ReceiptExtras, type RecoveryCardInput, type RecoveryCardResult, type RecoveryCardTrigger, type RecoveryCardValue, type RelayChain, type RelayLedger, type RelayLedgerRecord, type RelayMeta, type RelayMetaInput, type RenderReceiptResult, type RepoBaseline, type RescueDiff, type RescueSnapshot, type RestoreDiffRow, type RestoreResult, type ResumeSkillSpec, type ScopeFile, type SessionControllerLike, type SessionFacts, type SessionSignature, type ShareCardInput, type ShareManifest, type SharePackage, type StallCard, type StallOptions, type StallResult, type StallWarning, type StoreEntriesRead, type SyncConfig, type SyncOutcome, type SyncStatus, type TakeoverMode, type TakeoverOutcome, type TakeoverState, type TakeoverSwitches, type TeamWorkerState, type TeamWorkerStatus, type TimingResult, type ToDshResult, type Trust, type UnjoinedRow, type V3AppendResult, type V3LoadDevicesResult, type V3LoadReceiptsResult, type V3LoadTeamResult, type VerifyFacts, type WritebackClass, type ZombieEntry, escHtml$1 as escRescueHtml };
 //# sourceMappingURL=index.d.ts.map
