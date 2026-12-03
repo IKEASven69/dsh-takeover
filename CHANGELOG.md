@@ -1,44 +1,52 @@
 # Changelog — dsh-takeover
 
-## [未发布]
+## [0.30.0] — 2026-12-01
 
-0.27 体验支柱②③与 0.3 战略面全部结项入册（计划：`docs/PLAN-0.27.md`、`docs/PLAN-0.3.md` §九拍板结果 2026-11-27）。纪律全程未破：不新增工具名（闭集 7 名）、不新增 npm 依赖、`handoff: 1` 卡面协议只加字段不改语义（新字段一律走 extras）、外部 harness 会话存储零写入（T8 硬线）、zh/en 文案同加、辅助面 fail-open 绝不拦真实动作。失败原因码闭集终态 35 码（0.27-5 建立时 33 码，回灌结项扩 REPLY_STOPPED / REPLY_STATUS_UNREADABLE 两码）。
+> 本版把工作台体验打磨与协议层两批改动合并发布，版本号由 0.26.0 直接升到 0.30.0。全程不新增工具名、不新增依赖，外部 harness 的会话存储零写入。
+> 定稿日 2026-12-01；发版前 1380 tests 全绿、`npm pack --dry-run` 清单干净。
 
-### 协议地基与卡面语义字段（0.3 旗舰 1）
+全程守住：不新增工具名（闭集 7 名）、不新增 npm 依赖、`handoff: 1` 卡面协议只加字段不改语义（新字段一律走 extras）、外部 harness 会话存储零写入（T8 硬线）、zh/en 文案同加、辅助面 fail-open 绝不拦真实动作。失败原因码闭集终态 35 码（含回灌新增的 REPLY_STOPPED / REPLY_STATUS_UNREADABLE 两码）。
 
-- **0.3-F1c · handoff-schema conformance 兼容性套件**：为 `src/handoff-schema.ts` 建兼容性套件——新增 `tests/handoff-schema-conformance.spec.ts`（67 用例：六段卡 v1 解析/序列化/校验/diff roundtrip 矩阵、golden 字节冻结、四向适配器跨格式 roundtrip 与 D1–D7 失真清单、HANDOFF_LIMITS 逐项贴边越界闭集、非对象/怪对象/注入串/循环引用/原型污染敌意闭集）与 `tests/golden/handoff/` 七个中性虚构 golden 文件；零 src/ 改动、零既有测试改动。
-- **0.3-P1a · 信任与时效随卡**：`extras.trust`（candidate|verified|disputed|superseded）+ `validUntil`（ISO 串/epoch 毫秒）+ `evidence[]` 数据面（闭集/解析/conformance）+ absorb 闸只落 verified，其余逐条如实记 refused 原因；validUntil 已过期拒绝（口径与 reply.ts parseTimeMs 同：解析不出不瞎判）；字段缺席 = 旧卡零破坏。
-- **0.3-P1b · 跨 agent 通信元数据**：`returnTo` / `accepts` / `returns` / `priority` / `timeout` 进 extras——AgentCommMetaV1 规范形态 + AGENT_PRIORITIES 闭集 + parseAgentCommMeta 解析 + conformance（priority closedSet、returnTo traversal、timeout 正数、accepts/returns 字符串）；字段经既有 extras 通道随卡旅行、round-trip 钉死。
-- **0.3-P1c · 浏览器现场元数据**：`extras.browserScene = {sites:[{site,confidence(certain|likely),handbackNote?}],note?}`，白名单解析；红线硬实现——cookie/凭据形态键（cookie/session-token/authorization/bearer/password/secret/api-key）一律剥离且值绝不回显，conformance 对凭据键标 closedSet 红线违规；纯静态读取不驱动浏览器。
-- **0.3-P1d · 记忆治理签收策略**：`extras.governance = {contributor,consumer,reviewBeforeInject,memoryVersion,sources}`——contributor/consumer 分离、reviewBeforeInject=true 时 absorb 拒绝机器直落、consumer 与目标键/族不符拒绝（''/any/* 不限）、版本+来源可审计；只做签收策略字段与 absorb 过滤，零新存储。生产端：pushMemoryCard 恒章 governance（contributor=来源 agent 去重、memoryVersion=快照时刻、sources=来源路径，全派生自扫描事实不虚构）。
+### 协议地基与卡面语义字段
 
-### 失败原因码与 dry 预演引导（0.27 支柱②）
+- **handoff-schema conformance 兼容性套件**：为 `src/handoff-schema.ts` 建兼容性套件——新增 `tests/handoff-schema-conformance.spec.ts`（67 用例：六段卡 v1 解析/序列化/校验/diff roundtrip 矩阵、golden 字节冻结、四向适配器跨格式往返与七类已知失真清单、HANDOFF_LIMITS 逐项贴边越界闭集、非对象/怪对象/注入串/循环引用/原型污染敌意闭集）与 `tests/golden/handoff/` 七个中性虚构 golden 文件。
+- **信任与时效随卡**：`extras.trust`（candidate|verified|disputed|superseded）+ `validUntil`（ISO 串/epoch 毫秒）+ `evidence[]` 数据面（闭集/解析/conformance）+ absorb 闸只落 verified，其余逐条如实记 refused 原因；validUntil 已过期拒绝（口径与 reply.ts parseTimeMs 同：解析不出不瞎判）；字段缺席 = 旧卡零破坏。
+- **跨 agent 通信元数据**：`returnTo` / `accepts` / `returns` / `priority` / `timeout` 进 extras——AgentCommMetaV1 规范形态 + AGENT_PRIORITIES 闭集 + parseAgentCommMeta 解析 + conformance（priority closedSet、returnTo traversal、timeout 正数、accepts/returns 字符串）；字段经既有 extras 通道随卡旅行、round-trip 钉死。
+- **浏览器现场元数据**：`extras.browserScene = {sites:[{site,confidence(certain|likely),handbackNote?}],note?}`，白名单解析；红线硬实现——cookie/凭据形态键（cookie/session-token/authorization/bearer/password/secret/api-key）一律剥离且值绝不回显，conformance 对凭据键标 closedSet 红线违规；纯静态读取不驱动浏览器。
+- **记忆治理签收策略**：`extras.governance = {contributor,consumer,reviewBeforeInject,memoryVersion,sources}`——contributor/consumer 分离、reviewBeforeInject=true 时 absorb 拒绝机器直落、consumer 与目标键/族不符拒绝（''/any/* 不限）、版本+来源可审计；只做签收策略字段与 absorb 过滤，零新存储。生产端：pushMemoryCard 恒章 governance（contributor=来源 agent 去重、memoryVersion=快照时刻、sources=来源路径，全派生自扫描事实不虚构）。
 
-- **0.27-5 + 0.27-7 · 失败原因码 + dry 预演引导（两项一并结项）**：①失败原因码——FAIL_CODES 闭集（33 码，含计划点名的 NO_COMPACTABLE_RANGE / PATCH_TOO_LARGE / SIGNATURE_MISMATCH / GIT_CONFLICT / TOKEN_METER_UNAVAILABLE）+ failValue/normalizeFailCode（闭集外归 UNKNOWN 且 error 原文随行=上下文）+ 四个边界归类器（sync/env/triage/gate），寄存（pushHandoff/pushConfigCard/密钥闸/空壳闸）、取件（inboxLoad/Show/List/History/回读四态/triage/v3 只读动作）、同步（handoff_sync 全 action）与 server 端点（takeover/send/lifeboat/sync/env-backup/memory-push/dismiss/pin/unpin/restore）每条失败路径返回值带非空 code；降级码 PATCH_TOO_LARGE/TOKEN_METER_UNAVAILABLE/SIGNATURE_MISMATCH/GIT_DRIFT 随成功结果的 warnings 带出；渲染面按 code 从词典出人话文案；zh/en 人话文案集中 `src/locales.ts` 新增独立节（failcode_ 前缀，33×2 键 + failCodeText 取词函数）。②dry 预演引导——`handoff_push` 新增 dry 参数（不新增工具名）：pushHandoffDry 与真实寄存完全同管线（同兜底/同密钥闸/同空壳闸/同物质层采集），零落盘（不写卡/信封/补丁、不生成签名密钥、不跑 hippo CLI、不记 lifecycle），返回「本来会写什么」逐文件三态预告（将新建/将覆盖/将相同，覆盖行带 existingSha256/existingBytes 明示覆盖掉什么）+ 条件性写入说明（hippo 侧车不预演、缺签名密钥时真实寄存会生成 `.signing-key.json`）；补丁边车计划 planPatchSidecar 与 writePatchSidecar 逐行同口径、由 spec 三形态（plain/gzip/分块）对照验证等价；首次使用引导（dryGuide/pushGuideFirstUse，zh/en）随 dry 结果恒带、随真实寄存在收件箱全空时返回；lifeboat 端点透传 dry（预演救生艇抢出）；「无任何自动切会话路径」经会话控制器间谍测试确认：lifeboat dry/preview/确认与 handoff_push 工具位 dry/真实寄存全程零 create/rename/prompt 调用，建会话只存在于用户显式点击的 POST /takeover。
+### 失败原因码与 dry 预演引导
 
-### 回灌、续接与撤销（0.3 旗舰 2 / P0）
+- **失败原因码 + dry 预演引导**：①失败原因码——FAIL_CODES 闭集（33 码，含计划点名的 NO_COMPACTABLE_RANGE / PATCH_TOO_LARGE / SIGNATURE_MISMATCH / GIT_CONFLICT / TOKEN_METER_UNAVAILABLE）+ failValue/normalizeFailCode（闭集外归 UNKNOWN 且 error 原文随行=上下文）+ 四个边界归类器（sync/env/triage/gate），寄存（pushHandoff/pushConfigCard/密钥闸/空壳闸）、取件（inboxLoad/Show/List/History/回读四态/triage/v3 只读动作）、同步（handoff_sync 全 action）与 server 端点（takeover/send/lifeboat/sync/env-backup/memory-push/dismiss/pin/unpin/restore）每条失败路径返回值带非空 code；降级码 PATCH_TOO_LARGE/TOKEN_METER_UNAVAILABLE/SIGNATURE_MISMATCH/GIT_DRIFT 随成功结果的 warnings 带出；渲染面按 code 从词典出人话文案；zh/en 人话文案集中 `src/locales.ts` 新增独立节（failcode_ 前缀，33×2 键 + failCodeText 取词函数）。②dry 预演引导——`handoff_push` 新增 dry 参数（不新增工具名）：pushHandoffDry 与真实寄存完全同管线（同兜底/同密钥闸/同空壳闸/同物质层采集），零落盘（不写卡/信封/补丁、不生成签名密钥、不跑 hippo CLI、不记 lifecycle），返回「本来会写什么」逐文件三态预告（将新建/将覆盖/将相同，覆盖行带 existingSha256/existingBytes 明示覆盖掉什么）+ 条件性写入说明（hippo 侧车不预演、缺签名密钥时真实寄存会生成 `.signing-key.json`）；补丁边车计划 planPatchSidecar 与 writePatchSidecar 逐行同口径、由 spec 三形态（plain/gzip/分块）对照验证等价；首次使用引导（dryGuide/pushGuideFirstUse，zh/en）随 dry 结果恒带、随真实寄存在收件箱全空时返回；lifeboat 端点透传 dry（预演救生艇抢出）；「无任何自动切会话路径」经会话控制器间谍测试确认：lifeboat dry/preview/确认与 handoff_push 工具位 dry/真实寄存全程零 create/rename/prompt 调用，建会话只存在于用户显式点击的 POST /takeover。
 
-- **0.3-F2a · 回灌**：新建 `src/reply.ts` 纯函数面（载荷构造/幂等去重/失败三态/fail-closed 投递闸/统一状态六态推导/控制器最小面），`handoff_inbox` 挂 action=reply、server 挂 POST `/dsh-takeover/reply`，投递只走宿主 dsh-api-session-controller 的 prompt RPC（绝不直接写任何会话存储）；目标会话被用户手动停止时拒投并如实提示、confirm:true 显式动作才可打断，状态/日志读不出一律不投（fail-closed，对齐 auto-continue 用户 stop 优先语义）；码表扩 REPLY_STOPPED / REPLY_STATUS_UNREADABLE 两码并 zh/en 同加；统一状态走返回值 extras。
-- **0.3-P0a · 两条续接路径**：`handoff_inbox` 新增 action=clear-continue（原地清空续接：confirm 两步强制 + 先落卡回退锚点 + fail-closed 会话闸/stop 优先 + 不可逆文案明示）与 action=continue-new（新会话注入：控制器 create→rename→prompt RPC 投递取件指令 + relay 溯源 + 台账留痕），均挂既有工具 action、零新工具名。
-- **0.3-P0b · push 全链路撤销 + 留痕**：`handoff_push` 新增 undo/undoConfirm 参数（两步强制回滚该次寄存写入 pending/ 的全部 `<id>.*` 随卡文件并落 undo 台账行）；每次真实寄存成功自动落 kind=push 台账行——`v3/undo.jsonl` 台账复用 v3-store 形态（tmp+rename 原子追加、8MB 尺寸闸、坏行跳过、fail-open）。
+### 回灌、续接与撤销
 
-### 签收状态机与团队/跨设备只读面（0.3 P1 / S1）
+- **回灌**：新建 `src/reply.ts` 纯函数面（载荷构造/幂等去重/失败三态/fail-closed 投递闸/统一状态六态推导/控制器最小面），`handoff_inbox` 挂 action=reply、server 挂 POST `/dsh-takeover/reply`，投递只走宿主 dsh-api-session-controller 的 prompt RPC（绝不直接写任何会话存储）；目标会话被用户手动停止时拒投并如实提示、confirm:true 显式动作才可打断，状态/日志读不出一律不投（fail-closed，对齐 auto-continue 用户 stop 优先语义）；码表扩 REPLY_STOPPED / REPLY_STATUS_UNREADABLE 两码并 zh/en 同加；统一状态走返回值 extras。
+- **两条续接路径**：`handoff_inbox` 新增 action=clear-continue（原地清空续接：confirm 两步强制 + 先落卡回退锚点 + fail-closed 会话闸/stop 优先 + 不可逆文案明示）与 action=continue-new（新会话注入：控制器 create→rename→prompt RPC 投递取件指令 + relay 溯源 + 台账留痕），均挂既有工具 action、零新工具名。
+- **push 全链路撤销 + 留痕**：`handoff_push` 新增 undo/undoConfirm 参数（两步强制回滚该次寄存写入 pending/ 的全部 `<id>.*` 随卡文件并落 undo 台账行）；每次真实寄存成功自动落 kind=push 台账行——`v3/undo.jsonl` 台账复用 v3-store 形态（tmp+rename 原子追加、8MB 尺寸闸、坏行跳过、fail-open）。
 
-- **0.3-F2b · 轻量签收状态机**：按 PLAN-0.3.md §四 P1 第 3 条——ack→submit(refs 必填)→verify/reject→close 四态闭集，不能自验自己；纯函数进新模块 `src/ackflow.ts`，持久化进 `src/v3-store.ts` 台账族第 4 员 ackflow.jsonl，server 接线既有只读端点族新 action GET `/dsh-takeover/v3/ack` 展示状态；止步于卡生命周期，不做任务运行时。
-- **0.3-S1 · 团队桥/跨设备端点接线**：勘察确认 v3/team 与 v3/devices 两只读端点已消费真实台账（v3-store loadTeamStates/loadDeviceStates × team-bridge needsHumanAttention/mergeTeamStates × cross-device renderDeviceInbox），缺的是面板消费面——新建 client.ts TeamDeviceBlock 懒加载块挂进 WorkspaceBody 收件箱体（设置卡 Panel 内嵌同一 WorkspaceBody，面板/设置卡两面同盖），展开即拉 GET v3/team + GET v3/devices 真实台账，只读呈现：团队 worker 状态卡（状态闭集徽标/worker/角色/自述问题/最紧急置顶/ready 折叠计数）+ 设备签收四分组（需要我接/我已接逐卡行，已归档/已失效与他设备计数不隐藏）；v3/team 响应新增 drafts 字段（需人 worker 逐条过 workerStateToCardDraft 翻译成六段交接卡草稿，翻译失败如实 draftSkipped 计数不编草稿）；zh/en 文案同加 22 键；纯只读零 button（不造编排内核、不做推送网关、无任何接管/签收写侧）。
+### 签收状态机与团队/跨设备只读面
 
-### 救生艇 2.0 与记忆漂移审计（0.3 旗舰 3/4）
+- **轻量签收状态机**：ack→submit(refs 必填)→verify/reject→close 四态闭集，不能自验自己；纯函数进新模块 `src/ackflow.ts`，持久化进 `src/v3-store.ts` 台账族第 4 员 ackflow.jsonl，server 接线既有只读端点族新 action GET `/dsh-takeover/v3/ack` 展示状态（本版只有读端点，尚无写入入口）；止步于卡生命周期，不做任务运行时。
+- **团队桥/跨设备只读面**：v3/team 与 v3/devices 两只读端点消费真实台账（v3-store loadTeamStates/loadDeviceStates × team-bridge needsHumanAttention/mergeTeamStates × cross-device renderDeviceInbox）；本版补上面板消费面：WorkspaceBody 收件箱体内的 TeamDeviceBlock 懒加载块（设置卡 Panel 内嵌同一 WorkspaceBody，面板/设置卡两面同盖），展开即拉 GET v3/team + GET v3/devices 真实台账，只读呈现：团队 worker 状态卡（状态闭集徽标/worker/角色/自述问题/最紧急置顶/ready 折叠计数）+ 设备签收四分组（需要我接/我已接逐卡行，已归档/已失效与他设备计数不隐藏）；v3/team 响应新增 drafts 字段（需人 worker 逐条过 workerStateToCardDraft 翻译成六段交接卡草稿，翻译失败如实 draftSkipped 计数不编草稿）；zh/en 文案同加 22 键；纯只读零 button（不造编排内核、不做推送网关、无任何接管/签收写侧）。
 
-- **0.3-F3 · 救生艇 2.0 接线**：新建 `src/recovery-card.ts` 组合层，把 lifeboat2 的 detectCrashSignals / verifyChecksum / buildRecoveryPlan 接进预警链——contextHealth 预警态（warn/critical）或取件核验异常（lifecycle stage=pickup 三闭集理由 drift_mismatch/git_unavailable/sig_tampered）时按需产出可操作恢复卡（崩溃信号+规范快照含确定性 checksum+可选校验比对+四步指引），挂既有 GET state（`?recovery=1` 展开 state.recoveryCard）与 GET v3/decision（响应附 `.recovery`）两个既有展开位，不新增端点名/工具名；面板决策条随响应渲染恢复卡（zh/en 文案同加）；数据缺席一律显式 unknowns（事件流缺席→信号扫描未执行、无期望值→校验未比对、缺 repoUrl/ref→指引 blocked 步骤），绝不反推 usage/window 编造水位。
-- **0.3-F4 · 记忆漂移审计接线**：absorb（=记忆「恢复」动作）落盘后调 `src/memory-drift.ts` 的 auditDrift 出「新增/丢失/过时/矛盾/降级」五类 diff 清单，renderDriftReport 渲染 markdown 随吸收回执（renderAbsorb）与结构化结果（AbsorbResult.drift）带出。before = 卡内「建议加载」段条目（交接时快照随卡旅行——卡就是快照载体，不建任何新存储），after = 吸收后目标记忆文件条目（新增导出 memoryEntriesFromLines 逐行映射，key=行内容 sha256 与 absorb 去重哈希同口径，同键⟺同行）；行式记忆无条目级信任/时效元数据 → 矛盾/过时/降级结构性为空（如实空，绝不编）；审计失败缺省（fail-open 绝不拦吸收）；未执行（confirm 拒绝）不出审计；hippo-db 目标走引擎入库如实无 drift；markdown 超 16K 截断显示并如实打标（结构化 report 恒完整）。
+### 救生艇 2.0 与记忆漂移审计
 
-### 工作台体验（0.27 支柱③）
+- **救生艇 2.0 接线**：新建 `src/recovery-card.ts` 组合层，把 lifeboat2 的 detectCrashSignals / verifyChecksum / buildRecoveryPlan 接进预警链——contextHealth 预警态（warn/critical）或取件核验异常（lifecycle stage=pickup 三闭集理由 drift_mismatch/git_unavailable/sig_tampered）时按需产出可操作恢复卡（崩溃信号+规范快照含确定性 checksum+可选校验比对+四步指引），挂既有 GET state（`?recovery=1` 展开 state.recoveryCard）与 GET v3/decision（响应附 `.recovery`）两个既有展开位，不新增端点名/工具名；面板决策条随响应渲染恢复卡（zh/en 文案同加）；数据缺席一律显式 unknowns（事件流缺席→信号扫描未执行、无期望值→校验未比对、缺 repoUrl/ref→指引 blocked 步骤），绝不反推 usage/window 编造水位。
+- **记忆漂移审计接线**：absorb（=记忆「恢复」动作）落盘后调 `src/memory-drift.ts` 的 auditDrift 出「新增/丢失/过时/矛盾/降级」五类 diff 清单，renderDriftReport 渲染 markdown 随吸收回执（renderAbsorb）与结构化结果（AbsorbResult.drift）带出。before = 卡内「建议加载」段条目（交接时快照随卡旅行——卡就是快照载体，不建任何新存储），after = 吸收后目标记忆文件条目（新增导出 memoryEntriesFromLines 逐行映射，key=行内容 sha256 与 absorb 去重哈希同口径，同键⟺同行）；行式记忆无条目级信任/时效元数据 → 矛盾/过时/降级结构性为空（如实空，绝不编）；审计失败缺省（fail-open 绝不拦吸收）；未执行（confirm 拒绝）不出审计；hippo-db 目标走引擎入库如实无 drift；markdown 超 16K 截断显示并如实打标（结构化 report 恒完整）。
 
-- **0.27-13 · 操作回执统一横幅**：接管/寄存/救生艇/批量/签收/续接的成功与失败回执统一走 showNotice 一处，三色闭集（成功绿 bt-banner-ok / 失败红 bt-banner-err / 待确认黄 bt-banner-warn）全落 `--tk-*` token（新增 `--tk-err-soft`/`--tk-err-line` 补齐三色底纹描边，并把旧 `.bt-banner-err` 的裸 rgba 背景一并 token 化），8s 消失策略原样保留（常量化 NOTICE_TTL_MS=8000）；失败文案经纯函数 failBannerText 消费 locales failcode 节人话（zh/en 同取、原始 code 括注可对账、无 code 原文随行不编口径）；client 的 post() 边界把服务端稳定 code 挂上 Error 透传（消息口径零变化）；批量清空补上此前完全缺失的成功回执（如实报张数）。
-- **0.27-12 · 概念渐进披露**：先对两个首屏面（工作台默认收件箱视图 + 设置卡默认命令速览页签）做了全 DOM 术语盘点，可见首屏唯一术语是 coverage 瓦片 title 属性里的「四态」（en 版 Four states 同病）——改写 coverageBadgeTitle zh/en 去术语并指向二级入口；四态/tombstone/三态裁决/T8 四族概念收进二级「为什么这么标」：①设置卡 pane('sem') 新增默认收起的 details 折叠块（semWhyTitle/States/Verdict/Tombstone/T8 五键，逐句对齐 README.md:49/51/87/53+65 口径），②HelpCard 新增 qa9 术语问答（guide 视图复用 HelpCard 同体覆盖）；zh/en 同加。首屏禁词守卫断言落在新 spec。
-- **0.27-9 · 命令面板当「前门」**：Ctrl/⌘+K 从「只聚焦过滤框」扩成上下文命令面板——五视图切换（与导航轨同一 setView）/一键接管（ForeignBrowser 行钮经 registerTakeoverCommand 注册的同一 runTakeover 闭包，先切到浏览器视图让预检门与回执可见）/导出全部与导出 HTML 报告（导出菜单同一函数）/打开设置（Panel 内嵌时传入的真实入口；浮层无把手时命令如实缺席）；每项带数字快捷键标注（面板打开且未输入时数字直达，非空时数字照常进过滤词）；面板内 ↑/↓/Home/End 移选、Enter 执行、Esc 关闭且焦点归还唤出前元素，Esc 不漏给浮层壳（preventDefault+stopPropagation，与过滤框「有字先清空」同契约）；`/` 聚焦收件箱过滤框原行为不变。filterCommands/paletteMove 纯函数可 node 直测。
-- **0.27-10 · 键盘语法**：①G I/B/H/M/? 二键和弦跳五视图（gChordView 纯函数映射，1.2s 超时自动拆弦，非和弦键不吞不跳，可编辑元素一律放行）——与导航轨按钮同一 setView 不分叉；②J/K 在可见待取件卡间移动选中光标（PendingList 把滤后排序的显示序上报 onVisibleRows，低信息组折叠不入列，首尾循环，选中环走 `--tk-a-line` outline 不破投影闭集；卡是服务端定序文件无重排能力，移卡按 Linear 语法实现为光标选中）；③Enter 接管选中卡——与「一键取件」按钮同一 takeInbox 同一形参（测试断言 POST mode=inbox+reference=选中 id 与既有按钮测试同构），光标模式由 J/K 进入、鼠标点击退出；④兼容现有 ↑/↓（轨循环与面板内移选均不受影响）与 `/`；⑤菜单旁标快捷键：导航轨五项旁标 G 键位（含轨底手写的指南钮补齐 G ?）、光标行取件钮旁标 ↵；⑥? 速查表落指南视图 HelpCard（data-kbd-sheet，G 和弦/J K/Enter/`/`/⌘K/↑↓/Esc 七行）zh/en 全。
-- **0.27-11 · 常驻占用环**：ComposerChip 旁 28px SVG 占用环（OccupancyRing 组件），chip 侧 30s 轻量轮询 GET `/state?sessionId=` 并复用 contextHealthOf 防御式读取——≥70% 黄（`--tk-warn`）、≥85% 红（`--tk-err`）、其余中性（`--tk-dim`），阈值与 host 半 contexthealth.ts 的 WARN_RATIO 0.7 / CRITICAL_RATIO 0.85 同源同值；点环=展开工作台并落处置动作（contextHealth.action 已给 lifeboat/deposit，经新 armAction prop 挂载即触发与预警条按钮同一 openPreview 入口的预览-确认模态——零落盘，取消零变化；普通 chip 开壳与所有关壳路径清 armAction 不误携）；无座位不挂载、老宿主（state 缺 contextHealth）/探测失败/level unknown/ratio 缺席一律不渲染（fail-open 不编占用）；色值全部走 `--tk-*` token（TK_TOKENS 就地展开，无裸色）。纯函数 ringToneOf/ringArcPct 可 node 直测。
+### 抢救报告与导出模块
+
+- **可视化抢救报告**：🛟 救生艇抢出成功后，面板就地呈现一份抢救报告——抢救前水位、抢出的六段、耗时（界面计时）、签名/校验状态、恢复四步指引与对账说明，并常驻边界句「仅救在场会话；宿主重启/会话关闭抢不出」。数据来自抢出成功响应新增的可选字段 `rescue`（水位快照 + 恢复计划，全 fail-open，取不到就不带该字段）；字段缺席时不渲染，原来的一行回执不变。报告只展示不执行：校验缺席写「未比对」、不编哈希，水位差值只表述为两份快照之间的跨机恢复对比，不当作抢出成效。
+- **三个导出模块**（供其他插件或脚本 import；面板与工具内暂无入口）：`src/relay.ts` 额度接力数据面（`extras.relay` 契约、W1–W4 写回分档、接力卡六段）；`src/relay-writeback.ts` CLI 一行型写回（默认 dry；只有显式确认才启动外部 CLI，只投一句话、不写任何外部会话存储，未做实机验证）；`src/disk-bill.ts` 磁盘账单只读数据面（目录三态分类、会话署名、隔离计划与账单渲染；不扫盘、不删文件）。
+
+### 工作台体验
+
+- **操作回执统一横幅**：接管/寄存/救生艇/批量/签收/续接的成功与失败回执统一走 showNotice 一处，三色闭集（成功绿 bt-banner-ok / 失败红 bt-banner-err / 待确认黄 bt-banner-warn）全落 `--tk-*` token（新增 `--tk-err-soft`/`--tk-err-line` 补齐三色底纹描边，并把旧 `.bt-banner-err` 的裸 rgba 背景一并 token 化），8s 消失策略原样保留（常量化 NOTICE_TTL_MS=8000）；失败文案经纯函数 failBannerText 消费 locales failcode 节人话（zh/en 同取、原始 code 括注可对账、无 code 原文随行不编口径）；client 的 post() 边界把服务端稳定 code 挂上 Error 透传（消息口径零变化）；批量清空补上此前完全缺失的成功回执（如实报张数）。
+- **概念渐进披露**：首屏（工作台默认收件箱视图 + 设置卡默认命令速览页签）不再出现内部术语——原 coverage 瓦片 title 属性里的「四态」（en 版 Four states）改写为白话并指向二级入口；四态/tombstone/三态裁决/T8 四族概念收进二级「为什么这么标」：①设置卡 pane('sem') 新增默认收起的 details 折叠块（semWhyTitle/States/Verdict/Tombstone/T8 五键，逐句对齐 README.md:49/51/87/53+65 口径），②HelpCard 新增 qa9 术语问答（guide 视图复用 HelpCard 同体覆盖）；zh/en 同加。首屏禁词守卫断言落在新 spec。
+- **命令面板当「前门」**：Ctrl/⌘+K 从「只聚焦过滤框」扩成上下文命令面板——五视图切换（与导航轨同一 setView）/一键接管（ForeignBrowser 行钮经 registerTakeoverCommand 注册的同一 runTakeover 闭包，先切到浏览器视图让预检门与回执可见）/导出全部与导出 HTML 报告（导出菜单同一函数）/打开设置（Panel 内嵌时传入的真实入口；浮层无把手时命令如实缺席）；每项带数字快捷键标注（面板打开且未输入时数字直达，非空时数字照常进过滤词）；面板内 ↑/↓/Home/End 移选、Enter 执行、Esc 关闭且焦点归还唤出前元素，Esc 不漏给浮层壳（preventDefault+stopPropagation，与过滤框「有字先清空」同契约）；`/` 聚焦收件箱过滤框原行为不变。
+- **键盘语法**：①G I/B/H/M/? 二键和弦跳五视图（gChordView 纯函数映射，1.2s 超时自动拆弦，非和弦键不吞不跳，可编辑元素一律放行）——与导航轨按钮同一 setView 不分叉；②J/K 在可见待取件卡间移动选中光标（PendingList 把滤后排序的显示序上报 onVisibleRows，低信息组折叠不入列，首尾循环，选中环走 `--tk-a-line` outline 不破投影闭集；卡是服务端定序文件无重排能力，移卡按 Linear 语法实现为光标选中）；③Enter 接管选中卡——与「一键取件」按钮同一入口、同一形参（POST mode=inbox + reference=选中卡 id），光标模式由 J/K 进入、鼠标点击退出；④兼容现有 ↑/↓（轨循环与面板内移选均不受影响）与 `/`；⑤菜单旁标快捷键：导航轨五项旁标 G 键位（含轨底手写的指南钮补齐 G ?）、光标行取件钮旁标 ↵；⑥? 速查表落指南视图 HelpCard（data-kbd-sheet，G 和弦/J K/Enter/`/`/⌘K/↑↓/Esc 七行）zh/en 全。
+- **常驻占用环**：ComposerChip 旁 28px SVG 占用环（OccupancyRing 组件），chip 侧 30s 轻量轮询 GET `/state?sessionId=` 并复用 contextHealthOf 防御式读取——≥70% 黄（`--tk-warn`）、≥85% 红（`--tk-err`）、其余中性（`--tk-dim`），阈值与 host 半 contexthealth.ts 的 WARN_RATIO 0.7 / CRITICAL_RATIO 0.85 同源同值；点环=展开工作台并落处置动作（contextHealth.action 已给 lifeboat/deposit，经新 armAction prop 挂载即触发与预警条按钮同一 openPreview 入口的预览-确认模态——零落盘，取消零变化；普通 chip 开壳与所有关壳路径清 armAction 不误携）；无座位不挂载、老宿主（state 缺 contextHealth）/探测失败/level unknown/ratio 缺席一律不渲染（fail-open 不编占用）；色值全部走 `--tk-*` token（TK_TOKENS 就地展开，无裸色）。
 
 ## [0.26.0] — 2026-11-20
 
@@ -119,6 +127,8 @@
 - 文档：README 双语重写为场景驱动版——徽标 hero、三场景、30 秒安装与上手指南、工作原理速览、工具与命令参考。
 - 质量闸：测试 327 全绿、typecheck + build 干净。
 
+> 以下为版本号重置之前的旧线记录（部分版本带 `old-line/*` 标签），与上面的版本号不在同一条线上；重名的两个标题加了 `old-line` 前缀。
+
 ## [0.4.5] — 2026-11-01
 
 指挥台版：浮层重排成导航轨 + 四全宽视图——收件箱概览瓦片化、设置卡三段页签化、`--tk-*` 语义 token 落地；设计宪法 DESIGN.md 首次引入，实现按其执行。
@@ -183,7 +193,7 @@
 - **协议层**：`conformance/`——handoff: 1 可执行符合性套件（11 条要求推导自 SPEC 原文，零依赖）。参考实现与独立第二实现（实现者只读 SPEC，与两仓代码零接触）双双 9/9 MUST 符合；第二实现暴露的 10 条规范歧义记录在 `conformance/SPEC-NOTES.md`。
 - **互通层**：INTERCHANGE v1（dsh-chat-import）↔ handoff: 1 双向转换（`scripts/interop-interchange.mjs`，bundle 双层 sha256 校验 + 确定性蒸馏）。真实交换验证：转换产物经对方插件 v0.26.2 真实 `import_chat` 导入成功。
 
-## [0.3.0] — 2026-10-20
+## [old-line 0.3.0] — 2026-10-20
 
 Relaying goes bidirectional, and memory joins the loop.
 
@@ -203,7 +213,7 @@ Relay provenance store: every takeover, takeover-with-deposit, and directed pick
 
 Relay provenance in the session log itself. Takeover, takeover-with-deposit, and directed pickup now append a first-party record into the DSH session log through the host's experimental plugin-record API (`@deepseek-ai/dsh-session ≥0.2.1-alpha.2`): which external agent and session (or which inbox card) a session came from, timestamped, written right after the delivery lands. The record is an ignorable event — it never enters model context, rides along with forks and resumes, and survives as durable proof of a session's origin. Best-effort by design: on hosts without the API the plugin behaves exactly like 0.2.0.
 
-## [0.2.0] — 2026-10-10
+## [old-line 0.2.0] — 2026-10-10
 
 First public release. Cross-agent session takeover for DeepSeek Harness: pull, deposit, and take over work across eight external agents over the open `handoff: 1` protocol.
 

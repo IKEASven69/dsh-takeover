@@ -1,6 +1,6 @@
 {
   "name": "@cold777/dsh-takeover",
-  "version": "0.26.0",
+  "version": "0.30.0",
   "description": "跨 agent 会话接力 cross-agent session relay：拉取二十三家外部 agent 会话（/resume-*）、把当前 DSH 会话按 handoff: 1 开放协议寄存进 ~/.handoff/pending/、开局取件接着干",
   "type": "module",
   "main": "./lib/index.js",
