@@ -613,9 +613,12 @@ describe('memory 出卡：governance 恒章 + trust/validUntil/evidence 显式�
   test('handoff_memory 工具面：push 直通 P1 签收策略入参（既有 action，不新增工具名）', async () => {
     const tmp = mkdtempSync(join(tmpdir(), 'dsh-p1-tool-'))
     process.env['HANDOFF_HOME'] = tmp
-    // 工具面 execute 的扫描走真实 homedir——临时 USERPROFILE 指向临时 home，保证确定性且不碰真实记忆
+    // 工具面 execute 的扫描走真实 homedir——临时 USERPROFILE / HOME 指向临时 home（os.homedir() 在 win32 读
+    // USERPROFILE、在 POSIX 读 HOME），保证确定性且不碰真实记忆
     const realUserProfile = process.env['USERPROFILE']
+    const realHome = process.env['HOME']
     process.env['USERPROFILE'] = tmp
+    process.env['HOME'] = tmp
     try {
       mkdirSync(join(tmp, '.claude'), { recursive: true })
       writeFileSync(join(tmp, '.claude', 'CLAUDE.md'), '偏好 bun。\n', 'utf-8')
@@ -648,6 +651,8 @@ describe('memory 出卡：governance 恒章 + trust/validUntil/evidence 显式�
     } finally {
       if (realUserProfile === undefined) delete process.env['USERPROFILE']
       else process.env['USERPROFILE'] = realUserProfile
+      if (realHome === undefined) delete process.env['HOME']
+      else process.env['HOME'] = realHome
       delete process.env['HANDOFF_HOME']
       rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
     }
